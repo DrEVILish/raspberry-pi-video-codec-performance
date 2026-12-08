@@ -155,10 +155,11 @@ p_stop (GstVideoDecoder * dec)
   CutepiPngvDec *self = (CutepiPngvDec *) dec;
   p_flush (dec);
   g_mutex_lock (&self->lock);
-  for (int i = 0; i < self->n_workers; i++) self->workers[i].quit = TRUE;
+  /* every slot, not n-workers: the property may have changed since start */
+  for (int i = 0; i < MAX_WORKERS; i++) self->workers[i].quit = TRUE;
   g_cond_broadcast (&self->cond);
   g_mutex_unlock (&self->lock);
-  for (int i = 0; i < self->n_workers; i++)
+  for (int i = 0; i < MAX_WORKERS; i++)
     if (self->workers[i].thread) { g_thread_join (self->workers[i].thread); self->workers[i].thread = NULL; }
   if (self->input_state) { gst_video_codec_state_unref (self->input_state); self->input_state = NULL; }
   return TRUE;
@@ -168,6 +169,8 @@ static gboolean
 p_set_format (GstVideoDecoder * dec, GstVideoCodecState * state)
 {
   CutepiPngvDec *self = (CutepiPngvDec *) dec;
+  /* The caps allow 16384 x 16384 (1 GiB a frame, and the pool holds a dozen): refuse more than 32 megapixels. */
+  if ((guint64) state->info.width * state->info.height > (32u << 20)) return FALSE;
   if (self->input_state) gst_video_codec_state_unref (self->input_state);
   self->input_state = gst_video_codec_state_ref (state);
   GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, GST_VIDEO_FORMAT_RGBA,

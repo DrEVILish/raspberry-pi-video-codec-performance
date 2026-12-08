@@ -1,0 +1,2 @@
+# the SDK patch keeps its CRLF line endings, as git apply needs them to match the SDK's files
+*.patch -text

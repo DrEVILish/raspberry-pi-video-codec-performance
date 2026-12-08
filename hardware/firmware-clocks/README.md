@@ -81,7 +81,7 @@ vcgencmd get_throttled           # must stay throttled=0x0 under load
 sudo ./install-firmware-config.sh --remove && sudo reboot
 ```
 
-The script also keeps your previous file as `config.txt.codec-perf-bak`.
+The script also keeps your original file as `config.txt.codec-perf-bak` (made on the first run only).
 
 ---
 

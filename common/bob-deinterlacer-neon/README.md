@@ -23,7 +23,7 @@ BGRx, xRGB, xBGR, RGB, BGR, YUY2, UYVY, YVYU: any 8-bit layout whose planes are 
 
 | Property | Default | Meaning |
 |---|---|---|
-| `tff` | `true` | top field first. `false` for bottom-field-first material: ffprobe `field_order` `bb`, or `tb` (coded top first, displayed bottom first) |
+| `tff` | the stream's field order, else `true` | top field first. Leave it unset and the element follows the stream's own field order (when the caps carry it); set it to override. `false` for bottom-field-first material: ffprobe `field_order` `bb`, or `tb` (coded top first, displayed bottom first) |
 | `dmabuf` | `false` | write the pictures into contiguous **CMA dma-heap** buffers (`/dev/dma_heap/linux,cma`) and output `video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=YU12`. A GPU or a display plane can then use them without another copy. **I420 input only.** Strides: luma 64 bytes, chroma 32 |
 
 Timestamps: the first picture of a frame keeps its PTS, the second gets PTS + duration/2; each lasts half a frame.

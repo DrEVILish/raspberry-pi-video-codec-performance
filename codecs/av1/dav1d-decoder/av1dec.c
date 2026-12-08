@@ -107,15 +107,16 @@ static gboolean
 d_start (GstVideoDecoder * dec)
 {
   CutepiDav1dDec *self = (CutepiDav1dDec *) dec;
-  Dav1dSettings s;
-  lib.default_settings (&s);
-  s.n_threads = self->n_threads;        /* 0: one per core */
-  s.max_frame_delay = self->max_frame_delay;
-  s.apply_grain = 1;
-  s.allocator.cookie = self;
-  s.allocator.alloc_picture_callback = alloc_picture;
-  s.allocator.release_picture_callback = release_picture;
-  int r = lib.open (&self->ctx, &s);
+  struct { Dav1dSettings s; char spare[512]; } sb;      /* a newer libdav1d may write more fields than the bundled header */
+  Dav1dSettings *s = &sb.s;
+  lib.default_settings (s);
+  s->n_threads = self->n_threads;       /* 0: one per core */
+  s->max_frame_delay = self->max_frame_delay;
+  s->apply_grain = 1;
+  s->allocator.cookie = self;
+  s->allocator.alloc_picture_callback = alloc_picture;
+  s->allocator.release_picture_callback = release_picture;
+  int r = lib.open (&self->ctx, s);
   if (r < 0) {
     GST_ELEMENT_ERROR (self, LIBRARY, INIT, ("dav1d_open failed: %d", r), (NULL));
     return FALSE;

@@ -99,3 +99,5 @@ with `CUTEPI_CFHD_LIB=/path/to/libcutepi-cfhd.so`. If the library is missing, th
 | Property | Default | |
 |---|---|---|
 | `n-workers` | 3 | single-threaded decoders on alternate frames (1-4) |
+
+A process has four SDK copies in all (each keeps its own global state). An element takes up to `n-workers` of the free ones when it starts: a second element running at the same time gets what is left, and one that finds none fails to start with an error.

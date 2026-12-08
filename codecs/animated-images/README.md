@@ -18,6 +18,7 @@ them slowly or not at all:
 - **Parallel formats:** in GIF, WebP and APNG every frame's compressed data is a complete image of its region (only
   compositing depends on earlier frames), so worker threads decode frames ahead into a ring and one task composites
   them in order.
+- **Size limits:** a canvas or frame above 32 megapixels (and a file above 512 MB) is refused with an error: the work buffers are sized from numbers in the file.
 - **Few passes over the picture:** beside four decode workers the memory bus is the limit (one copy of a 1080p RGBA
   frame costs 5-14 ms), so a WebP or APNG frame that replaces its region is decoded straight into its place in the
   output buffer, and the compositor copies from the previous frame only what lies outside the new one. Opaque WebP

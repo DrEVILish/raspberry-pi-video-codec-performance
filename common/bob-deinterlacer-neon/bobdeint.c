@@ -41,6 +41,7 @@ typedef struct {
   GstElement parent;
   GstPad *sinkpad, *srcpad;
   gboolean tff, dmabuf;
+  gboolean tff_set;             /* the application set tff: it wins over the stream's field order */
   GstVideoInfo in, out;
   GstBufferPool *pool;
 } CutepiBob;
@@ -229,6 +230,10 @@ static gboolean
 bob_setcaps (CutepiBob * b, GstCaps * caps)
 {
   if (!gst_video_info_from_caps (&b->in, caps)) return FALSE;
+  /* Unless tff was set, the stream's own field order decides (a wrong guess shows as motion juddering back and forth). */
+  GstVideoFieldOrder fo = GST_VIDEO_INFO_FIELD_ORDER (&b->in);
+  if (!b->tff_set && fo == GST_VIDEO_FIELD_ORDER_TOP_FIELD_FIRST) b->tff = TRUE;
+  else if (!b->tff_set && fo == GST_VIDEO_FIELD_ORDER_BOTTOM_FIELD_FIRST) b->tff = FALSE;
   b->out = b->in;
   GST_VIDEO_INFO_INTERLACE_MODE (&b->out) = GST_VIDEO_INTERLACE_MODE_PROGRESSIVE;
   if (GST_VIDEO_INFO_FPS_N (&b->out) > 0) GST_VIDEO_INFO_FPS_N (&b->out) *= 2;
@@ -353,7 +358,10 @@ bob_change_state (GstElement * e, GstStateChange t)
 static void
 bob_set_property (GObject * o, guint id, const GValue * v, GParamSpec * ps)
 {
-  if (id == PROP_TFF) ((CutepiBob *) o)->tff = g_value_get_boolean (v);
+  if (id == PROP_TFF) {
+    ((CutepiBob *) o)->tff = g_value_get_boolean (v);
+    ((CutepiBob *) o)->tff_set = TRUE;
+  }
   else if (id == PROP_DMABUF) ((CutepiBob *) o)->dmabuf = g_value_get_boolean (v);
   else G_OBJECT_WARN_INVALID_PROPERTY_ID (o, id, ps);
 }
@@ -373,7 +381,7 @@ cutepi_bob_class_init (CutepiBobClass * k)
   ok->set_property = bob_set_property;
   ok->get_property = bob_get_property;
   g_object_class_install_property (ok, PROP_TFF, g_param_spec_boolean ("tff", "Top field first",
-          "The top field is shown first", TRUE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+          "The top field is shown first (when not set, the stream's field order is used, else top first)", TRUE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
   g_object_class_install_property (ok, PROP_DMABUF, g_param_spec_boolean ("dmabuf", "DMABuf output",
           "Write the pictures into CMA dma-heap buffers and pass them on as DMA_DRM DMABufs (I420 only)", FALSE,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));

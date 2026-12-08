@@ -3,5 +3,5 @@ PLUGIN := libgstcutepianimdec.so
 SRCS := animdec.c
 PKGS := gstreamer-1.0 gstreamer-video-1.0 gstreamer-app-1.0
 ELEMENT := cutepianimdec
-DEFS := -Iinclude
+DEFS := -Iinclude -I../../av1/dav1d-decoder/include   # dav1d headers: one copy, in the AV1 plugin folder
 include ../../../tools/plugin.mk

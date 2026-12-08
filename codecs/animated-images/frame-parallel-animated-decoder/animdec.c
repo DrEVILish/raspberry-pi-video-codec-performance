@@ -1099,6 +1099,7 @@ avis_samples (const guint8 * file, gsize flen, const guint8 * trak, const guint8
   guint32 si = 0;
   for (guint32 e2 = 0; e2 < nsc && si < n; e2++) {
     guint32 first = GST_READ_UINT32_BE (stsc + 8 + 12 * e2), per = GST_READ_UINT32_BE (stsc + 12 + 12 * e2);
+    if (first < 1) goto fail; /* chunks count from 1 */
     guint32 last = e2 + 1 < nsc ? GST_READ_UINT32_BE (stsc + 8 + 12 * (e2 + 1)) : nchunks + 1;
     for (guint32 c = first; c < last && c <= nchunks && si < n; c++) {
       guint64 off = wide ? GST_READ_UINT64_BE (stco + 8 + 8 * (c - 1)) : GST_READ_UINT32_BE (stco + 8 + 4 * (c - 1));
@@ -1106,7 +1107,7 @@ avis_samples (const guint8 * file, gsize flen, const guint8 * trak, const guint8
         av1_sample *sm = &g_array_index (a, av1_sample, si);
         sm->off = off;
         off += sm->size;
-        if (sm->off + sm->size > flen) goto fail;
+        if (sm->off > flen || sm->size > flen - sm->off) goto fail;
       }
     }
   }
@@ -1143,9 +1144,11 @@ avis_open (CutepiAnimDec * s)
     const guint8 *e;
     const char *p_tkhd[] = { "tkhd" }, *p_hdlr[] = { "mdia", "hdlr" }, *p_mdhd[] = { "mdia", "mdhd" };
     const char *p_auxl[] = { "tref", "auxl" };
-    const guint8 *tkhd = bmff_find (b, nx, p_tkhd, 1, &e), *hdlr = bmff_find (b, nx, p_hdlr, 2, &e);
-    const guint8 *mdhd = bmff_find (b, nx, p_mdhd, 2, &e);
-    if (!tkhd || !hdlr || !mdhd) continue;
+    const guint8 *e1, *e2, *e3;
+    const guint8 *tkhd = bmff_find (b, nx, p_tkhd, 1, &e1), *hdlr = bmff_find (b, nx, p_hdlr, 2, &e2);
+    const guint8 *mdhd = bmff_find (b, nx, p_mdhd, 2, &e3);
+    /* long enough for the fields read below (version 1 boxes put them 8 bytes later) */
+    if (!tkhd || !hdlr || !mdhd || e1 - tkhd < 24 || e2 - hdlr < 12 || e3 - mdhd < 24) continue;
     guint32 handler = GST_READ_UINT32_BE (hdlr + 8);
     if (handler != GST_READ_UINT32_BE ("pict") && handler != GST_READ_UINT32_BE ("auxv")) continue;
     guint32 id = GST_READ_UINT32_BE (tkhd + (tkhd[0] == 1 ? 20 : 12));
@@ -1170,12 +1173,13 @@ avis_open (CutepiAnimDec * s)
   }
   for (int k = 0; k < 2; k++) {
     if (!s->seq[k].samples) continue;
-    Dav1dSettings ds;
-    L.d_defaults (&ds);
-    ds.n_threads = 4;
-    ds.max_frame_delay = 4; /* four frames in flight, not two: the cores stay busy (+16% for cutepidav1ddec, +9% here) */
-    ds.all_layers = 0;
-    if (L.d_open (&s->seq[k].ctx, &ds) < 0) return FALSE;
+    struct { Dav1dSettings s; char spare[512]; } sb; /* a newer libdav1d may write more fields than the bundled header */
+    Dav1dSettings *ds = &sb.s;
+    L.d_defaults (ds);
+    ds->n_threads = 4;
+    ds->max_frame_delay = 4; /* four frames in flight, not two: the cores stay busy (+16% for cutepidav1ddec, +9% here) */
+    ds->all_layers = 0;
+    if (L.d_open (&s->seq[k].ctx, ds) < 0) return FALSE;
   }
   GstClockTime total = 0;
   for (guint i = 0; i < s->seq[0].samples->len; i++) total += g_array_index (s->seq[0].samples, av1_sample, i).dur;
@@ -1315,6 +1319,21 @@ dec_close (CutepiAnimDec * s)
 }
 
 /* Open the collected file: size, frames, loop count, total duration. */
+/* A canvas or a frame above this many pixels is refused: the work buffers are sized from numbers in the file, and
+ * a few bytes of header can ask for gigabytes (8 slots of the biggest frame, 4 bytes a pixel). */
+#define MAX_PIXELS (32u << 20)
+
+static gboolean
+sizes_ok (CutepiAnimDec * s)
+{
+  if (s->w <= 0 || s->h <= 0 || (guint64) s->w * s->h > MAX_PIXELS) return FALSE;
+  for (guint i = 0; i < s->frames->len; i++) {
+    const frame_info *f = &g_array_index (s->frames, frame_info, i);
+    if ((guint64) f->sw * f->sh > MAX_PIXELS) return FALSE;
+  }
+  return TRUE;
+}
+
 static gboolean
 dec_open (CutepiAnimDec * s)
 {
@@ -1326,7 +1345,8 @@ dec_open (CutepiAnimDec * s)
     case FMT_WEBP:
     case FMT_APNG:
     case FMT_GIF:
-      if (!(s->fmt == FMT_WEBP ? webp_open (s) : s->fmt == FMT_GIF ? gif_open (s) : apng_open (s))) return FALSE;
+      if (!(s->fmt == FMT_WEBP ? webp_open (s) : s->fmt == FMT_GIF ? gif_open (s) : apng_open (s)) || !sizes_ok (s))
+        return FALSE;
       workers_start (s);
       return TRUE;
     case FMT_AVIF: {
@@ -1526,7 +1546,11 @@ loop (CutepiAnimDec * s)
     s->need_segment = FALSE;
   }
   GstBuffer *b = NULL;
-  if (gst_buffer_pool_acquire_buffer (s->pool, &b, NULL) != GST_FLOW_OK) goto pause;
+  GstFlowReturn ar = gst_buffer_pool_acquire_buffer (s->pool, &b, NULL);
+  if (ar != GST_FLOW_OK) {
+    if (ar == GST_FLOW_ERROR) GST_ELEMENT_ERROR (s, RESOURCE, NO_SPACE_LEFT, ("no memory for a picture"), (NULL));
+    goto pause;
+  }
   GstVideoMeta *vm = gst_buffer_get_video_meta (b);
   GstMapInfo m;
   if (!gst_buffer_map (b, &m, GST_MAP_WRITE)) { gst_buffer_unref (b); goto pause; }
@@ -1591,7 +1615,7 @@ pause:
 static gboolean
 start_decoding (CutepiAnimDec * s)
 {
-  if (!dec_open (s)) {
+  if (!dec_open (s) || !sizes_ok (s)) {
     GST_ELEMENT_ERROR (s, STREAM, DECODE, ("could not decode this image"), ("format %d", s->fmt));
     return FALSE;
   }

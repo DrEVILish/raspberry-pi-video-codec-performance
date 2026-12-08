@@ -51,6 +51,10 @@ typedef struct {
  * library in a separate link namespace (dlmopen LM_ID_NEWLM), so no globals are shared. */
 static CfhdLib libs[MAX_WORKERS];
 static int nlibs;
+/* A copy serves one worker of one element at a time: two elements (a preview next to the wall) sharing a copy
+ * would share its globals again. */
+static gboolean lib_used[MAX_WORKERS];
+static GMutex lib_lock;
 
 
 typedef struct _Worker Worker;
@@ -70,13 +74,15 @@ struct _Worker {
   CFHD_DecoderRef dec;
   CFHD_MetadataRef md;
   GThread *thread;
+  int slot;                     /* its library copy in libs[] / lib_used[] */
   Job *job;                     /* the job handed to this worker, NULL when idle */
   gboolean quit;
 };
 
 struct _CutepiCfhdDec {
   GstVideoDecoder parent;
-  gint n_workers;
+  gint n_workers;               /* the property: how many to ask for */
+  gint n_active;                /* how many this element got (library copies may be taken by another element) */
   Worker workers[MAX_WORKERS];
   guint64 seq;                  /* frames handed out */
   GQueue pending;               /* Jobs in decode order */
@@ -134,23 +140,62 @@ worker_main (gpointer data)
   return NULL;
 }
 
+/* Closes the workers' decoders and gives their library copies back. */
+static void
+c_release (CutepiCfhdDec * self)
+{
+  g_mutex_lock (&self->lock);
+  for (int i = 0; i < self->n_active; i++)
+    self->workers[i].quit = TRUE;
+  g_cond_broadcast (&self->cond);
+  g_mutex_unlock (&self->lock);
+  for (int i = 0; i < self->n_active; i++) {
+    Worker *w = &self->workers[i];
+    if (w->thread)
+      g_thread_join (w->thread);
+    if (w->md)
+      w->lib->md_close (w->md);
+    if (w->dec)
+      w->lib->close (w->dec);
+    g_mutex_lock (&lib_lock);
+    lib_used[w->slot] = FALSE;
+    g_mutex_unlock (&lib_lock);
+    memset (w, 0, sizeof *w);
+  }
+  self->n_active = 0;
+}
+
 static gboolean
 c_start (GstVideoDecoder * dec)
 {
   CutepiCfhdDec *self = (CutepiCfhdDec *) dec;
-  if (self->n_workers > nlibs)
-    self->n_workers = nlibs;
   self->prepared = FALSE;
   self->fallback = FALSE;
   self->seq = 0;
   self->rejected = 0;
-  for (int i = 0; i < self->n_workers; i++) {
-    Worker *w = &self->workers[i];
+  self->n_active = 0;
+  g_mutex_lock (&lib_lock);
+  for (int k = 0; k < nlibs && self->n_active < self->n_workers; k++) {
+    if (lib_used[k])
+      continue;
+    lib_used[k] = TRUE;
+    Worker *w = &self->workers[self->n_active++];
     memset (w, 0, sizeof *w);
     w->self = self;
-    w->lib = &libs[i];
+    w->slot = k;
+    w->lib = &libs[k];
+  }
+  g_mutex_unlock (&lib_lock);
+  if (!self->n_active) {
+    GST_ELEMENT_ERROR (self, LIBRARY, INIT, ("all CineForm decoder copies are in use by other elements"), (NULL));
+    return FALSE;
+  }
+  GST_INFO_OBJECT (self, "%d of %d decoder copies taken", self->n_active, self->n_workers);
+  for (int i = 0; i < self->n_active; i++) {
+    Worker *w = &self->workers[i];
     if (w->lib->open (&w->dec, NULL) || w->lib->md_open (&w->md)) {
       GST_ELEMENT_ERROR (self, LIBRARY, INIT, ("CineForm decoder could not be opened"), (NULL));
+      c_release (self);
       return FALSE;
     }
     w->thread = g_thread_new ("cfhd-worker", worker_main, w);
@@ -159,6 +204,7 @@ c_start (GstVideoDecoder * dec)
 }
 
 static void job_free (Job * j);
+static void fb_stop (CutepiCfhdDec * self);
 
 /* Decodes one sample with FFmpeg's CineForm decoder into vf. */
 static gboolean
@@ -182,8 +228,10 @@ fb_decode (CutepiCfhdDec * self, const uint8_t * sample, size_t size, GstVideoFr
   }
   gst_app_src_push_buffer (GST_APP_SRC (self->fb_src), gst_buffer_new_memdup (sample, size));
   GstSample *smp = gst_app_sink_try_pull_sample (GST_APP_SINK (self->fb_sink), 5 * GST_SECOND);
-  if (!smp)
+  if (!smp) {
+    fb_stop (self);             /* a picture arriving late would be taken for the next frame's: start afresh */
     return FALSE;
+  }
   GstVideoInfo vi;
   GstVideoFrame in;
   gboolean ok = gst_video_info_from_caps (&vi, gst_sample_get_caps (smp)) &&
@@ -261,21 +309,7 @@ c_stop (GstVideoDecoder * dec)
 {
   CutepiCfhdDec *self = (CutepiCfhdDec *) dec;
   finish_all (self);
-  g_mutex_lock (&self->lock);
-  for (int i = 0; i < self->n_workers; i++)
-    self->workers[i].quit = TRUE;
-  g_cond_broadcast (&self->cond);
-  g_mutex_unlock (&self->lock);
-  for (int i = 0; i < self->n_workers; i++) {
-    Worker *w = &self->workers[i];
-    if (w->thread)
-      g_thread_join (w->thread);
-    if (w->md)
-      w->lib->md_close (w->md);
-    if (w->dec)
-      w->lib->close (w->dec);
-    memset (w, 0, sizeof *w);
-  }
+  c_release (self);
   fb_stop (self);
   self->fallback = FALSE;
   g_clear_pointer (&self->input_state, gst_video_codec_state_unref);
@@ -307,7 +341,7 @@ prepare (CutepiCfhdDec * self, uint8_t * sample, size_t size)
       enc = CFHD_ENCODED_FORMAT_RGBA_4444;
   self->pixfmt = enc == CFHD_ENCODED_FORMAT_RGBA_4444 ? CFHD_PIXEL_FORMAT_BGRA : CFHD_PIXEL_FORMAT_YUY2;
   int w = 0, h = 0;
-  for (int i = 0; i < self->n_workers; i++) {
+  for (int i = 0; i < self->n_active; i++) {
     Worker *wk = &self->workers[i];
     CFHD_PixelFormat actual;
     if (wk->lib->prepare (wk->dec, 0, 0, self->pixfmt, CFHD_DECODED_RESOLUTION_FULL, CFHD_DECODING_FLAGS_NONE,
@@ -321,7 +355,7 @@ prepare (CutepiCfhdDec * self, uint8_t * sample, size_t size)
       self->pixfmt == CFHD_PIXEL_FORMAT_BGRA ? GST_VIDEO_FORMAT_BGRA : GST_VIDEO_FORMAT_YUY2, w, h, self->input_state);
   gst_video_codec_state_unref (st);
   GST_INFO_OBJECT (self, "CineForm %dx%d (encoded format %d) to %s with %d decoders", w, h, enc,
-      self->pixfmt == CFHD_PIXEL_FORMAT_BGRA ? "BGRA" : "YUY2", self->n_workers);
+      self->pixfmt == CFHD_PIXEL_FORMAT_BGRA ? "BGRA" : "YUY2", self->n_active);
   return gst_video_decoder_negotiate (dec);
 }
 
@@ -367,11 +401,11 @@ c_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
     return ok ? gst_video_decoder_finish_frame (dec, frame) : gst_video_decoder_drop_frame (dec, frame);
   }
   /* At most one job per decoder in flight: finish the oldest before taking a busy one. */
-  Worker *w = &self->workers[self->seq++ % self->n_workers];
+  Worker *w = &self->workers[self->seq++ % self->n_active];
   GstFlowReturn ret = GST_FLOW_OK;
   for (;;) {
     g_mutex_lock (&self->lock);
-    gboolean busy = w->job != NULL || self->pending.length >= (guint) self->n_workers;
+    gboolean busy = w->job != NULL || self->pending.length >= (guint) self->n_active;
     g_mutex_unlock (&self->lock);
     if (!busy)
       break;

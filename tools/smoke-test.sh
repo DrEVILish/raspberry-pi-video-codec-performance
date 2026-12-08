@@ -40,6 +40,20 @@ ff -f gif "$TMP/a.gif" && used "$TMP/a.gif" cutepianimdec "animated GIF"
 ff -c:v libwebp -loop 0 "$TMP/a.webp" 2>/dev/null && used "$TMP/a.webp" cutepianimdec "animated WebP"
 if ff -c:v libsvtav1 -preset 12 "$TMP/v.mkv" 2>/dev/null || ff -c:v libaom-av1 -cpu-used 8 "$TMP/v.mkv" 2>/dev/null; then
   used "$TMP/v.mkv" cutepidav1ddec "AV1 in MKV"; else echo "skip  AV1 (no AV1 encoder in this ffmpeg)"; fi
+# Pixels, not just frame counts: the GIF decoder's output must equal FFmpeg's byte for byte.
+if [ -f "$TMP/a.gif" ]; then
+  gst-launch-1.0 -q filesrc location="$TMP/a.gif" ! typefind ! cutepianimdec ! video/x-raw,format=RGBA ! filesink location="$TMP/g.rgba" >/dev/null 2>&1
+  ffmpeg -v error -y -i "$TMP/a.gif" -f rawvideo -pix_fmt rgba "$TMP/g.ref" </dev/null
+  if [ -s "$TMP/g.ref" ] && cmp -s "$TMP/g.rgba" "$TMP/g.ref"; then echo "ok    animated GIF pixels equal FFmpeg's"; pass=$((pass+1))
+  else echo "FAIL  animated GIF pixels differ from FFmpeg's"; fail=$((fail+1)); fi
+fi
+# A damaged file must end in an error, never a crash or an abort (exit status 128 and up is a signal):
+# a 1x1 GIF whose frame says 65535 x 65535.
+printf 'GIF89a\001\000\001\000\000\000\000\054\000\000\000\000\377\377\377\377\200\000\000\000\377\377\377\002\002\104\001\000\073' > "$TMP/bomb.gif"
+( ulimit -v 4000000; timeout 60 gst-launch-1.0 -q filesrc location="$TMP/bomb.gif" ! typefind ! cutepianimdec ! fakesink >/dev/null 2>&1 )
+rc=$?
+if [ "$rc" -lt 128 ]; then echo "ok    GIF with an absurd frame size refused (exit $rc)"; pass=$((pass+1))
+else echo "FAIL  GIF with an absurd frame size crashed the pipeline (exit $rc)"; fail=$((fail+1)); fi
 ff -c:v hap "$TMP/h.mkv" && used "$TMP/h.mkv" cutepiqtmkvparse "HAP in MKV"
 ff -c:v dnxhd -profile:v dnxhr_lb -pix_fmt yuv422p "$TMP/d.mkv" && used "$TMP/d.mkv" cutepiqtmkvparse "DNxHR in MKV"
 echo "$pass passed, $fail failed"

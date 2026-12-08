@@ -119,7 +119,7 @@ still open and is marked as such.
 | **CineForm 4:2:2**: the ported GoPro SDK against FFmpeg's CineForm decoder | 58 dB: two different decoders, the difference can't be seen |
 | **CineForm RGBA** (3 files): our decoder against FFmpeg's | **was losing the transparency** in files made by FFmpeg (the SDK misread the format, so the output had no alpha). **Fixed** and checked on the Pi: alpha identical or 60 dB, colour 58-62 dB |
 | **CineForm RGB 12-bit**: our YUY2 output (made for the Pi's display planes) against FFmpeg's RGB | **open:** 42 dB compared as YUV, 33 dB compared as RGB. Squeezing RGB into 8-bit 4:2:2 YUV loses colour detail, and the RGB figure may also include a colour-maths mismatch in the comparison. Decoding these files to RGB instead would avoid it |
-| **1080i bob deinterlacer** against GStreamer's `deinterlace method=linear` (250 frames) | **identical** when its `tff` property matches the clip's field order (it doesn't read it from the stream; the test clip needs `tff=false`) |
+| **1080i bob deinterlacer** against GStreamer's `deinterlace method=linear` (250 frames) | **identical** when its `tff` property matches the clip's field order (left unset, it follows the field order in the stream's caps; the test clip needs `tff=false`) |
 | **10-bit to 8-bit packer** against GStreamer's `videoconvert` | 46-53 dB: both drop to 8-bit 4:2:0 and round slightly differently; the difference can't be seen |
 | **H.264**: the Pi's hardware decoder at the raised clocks against FFmpeg's software decoder | 80 dB (77.9-81.8 per frame): tiny rounding differences on every frame, far below what can be seen. The cause isn't known yet. FFmpeg and GStreamer's software decoders match each other exactly |
 
@@ -405,8 +405,8 @@ driver never asks for more. Add `h264_freq_min=500`, `isp_freq_min=500` and `cor
 **How do I deinterlace 1080i on a Raspberry Pi 4 in real time?**
 GStreamer's `deinterlace` reads the decoder's uncached frames twice and manages about 60 pictures a second. The
 NEON bob deinterlacer in [`common/bob-deinterlacer-neon/`](common/bob-deinterlacer-neon/) does 124 a second, with
-the same output as `deinterlace method=linear fields=all`. Set its `tff` property to the clip's field order: it
-doesn't read it from the stream.
+the same output as `deinterlace method=linear fields=all`. Left alone it follows the field order
+in the stream's caps; set its `tff` property to override it.
 
 **How do I play AV1 smoothly on a Raspberry Pi 4?**
 Use dav1d, not libaom: [`codecs/av1/`](codecs/av1/) has a GStreamer element that loads the system's libdav1d. It

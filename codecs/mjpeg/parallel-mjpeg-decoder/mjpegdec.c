@@ -73,7 +73,12 @@ worker_main (gpointer data)
     g_mutex_unlock (&self->lock);
     GstSample *out = NULL;
     if (gst_app_src_push_buffer (GST_APP_SRC (w->src), gst_buffer_ref (j->in)) == GST_FLOW_OK)
-      out = gst_app_sink_try_pull_sample (GST_APP_SINK (w->sink), 5 * GST_SECOND);
+      out = gst_app_sink_try_pull_sample (GST_APP_SINK (w->sink), 1 * GST_SECOND);
+    if (!out) {
+      /* jpegdec dropped the frame: restart its pipeline, or a picture arriving late would be taken for the next frame's */
+      gst_element_set_state (w->pipe, GST_STATE_NULL);
+      gst_element_set_state (w->pipe, GST_STATE_PLAYING);
+    }
     g_mutex_lock (&self->lock);
     j->out = out;
     j->done = TRUE;
@@ -136,10 +141,11 @@ m_stop (GstVideoDecoder * dec)
     job_free (j);
   }
   g_mutex_lock (&self->lock);
-  for (int i = 0; i < self->n_workers; i++) self->workers[i].quit = TRUE;
+  /* every slot, not n-workers: the property may have changed since start */
+  for (int i = 0; i < MAX_WORKERS; i++) self->workers[i].quit = TRUE;
   g_cond_broadcast (&self->cond);
   g_mutex_unlock (&self->lock);
-  for (int i = 0; i < self->n_workers; i++) {
+  for (int i = 0; i < MAX_WORKERS; i++) {
     Worker *w = &self->workers[i];
     if (w->thread) { g_thread_join (w->thread); w->thread = NULL; }
     if (w->pipe) {
