@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # smoke-test.sh: build every plugin in this repository and check that each one loads and does its job.
 # Makes small test files with ffmpeg in a temporary folder, runs each element through gst-launch-1.0 with the
 # freshly built plugins only (GST_PLUGIN_PATH), and counts the frames that come out.

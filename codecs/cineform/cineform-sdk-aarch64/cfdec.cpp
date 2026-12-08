@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 // cfdec FILE.MOV OUT.yuy2 [frames] [threads]: decode a CineForm MOV with the CineForm SDK to raw YUY2 (full
 // resolution) and print the average decode time. For checking a port against the reference x86 build.
 #include <cstdio>

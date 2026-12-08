@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # libcutepi-cfhd.so: the GoPro CineForm SDK (decoder and encoder) as one shared library for CuTePi's
 # cutepicfhddec element (gsp/cfhd), which loads it at run time. Builds natively on x86-64 (the SDK's own SSE2) and
 # on AArch64 (compat/: SSE2 through sse2neon, MMX through mmx2neon.h). No cmake needed.

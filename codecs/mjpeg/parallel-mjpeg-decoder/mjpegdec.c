@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepimjpegdec: Motion JPEG decoded on several cores (DESIGN §12.16).
  *
  * GStreamer's jpegdec (libjpeg-turbo) decodes one frame at a time: 8.1 ms a

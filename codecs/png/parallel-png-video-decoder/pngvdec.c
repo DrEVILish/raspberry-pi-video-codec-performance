@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepipngvdec: PNG video (PNG frames in MOV/MKV) decoded on several cores
  * (DESIGN §12.16).
  *

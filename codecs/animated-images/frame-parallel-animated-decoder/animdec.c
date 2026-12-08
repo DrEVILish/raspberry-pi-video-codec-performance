@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepianimdec: animated (and still) images GStreamer cannot play here —
  * animated WebP, APNG, AVIF (stills and sequences) and JPEG XL (stills and
  * animations) — decoded from the whole file into straight-alpha RGBA frames at

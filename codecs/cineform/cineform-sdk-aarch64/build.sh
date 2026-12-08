@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # build.sh: the GoPro CineForm SDK on 64-bit ARM (Raspberry Pi 4/5, any AArch64 Linux) as one shared library.
 #   ./build.sh                     clone upstream, add the AArch64 port, apply the patch, build libcutepi-cfhd.so
 #   sudo ./build.sh install        ... and install it to /usr/local/lib/cutepi/libcutepi-cfhd.so

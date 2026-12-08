@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* CuTePi: the SDK dithers its output with libc rand(), whose state is global and advances on every call: a frame's
  * dither (+-1 in ~1% of samples) depended on how many frames, and which threads, had drawn numbers before it, so
  * output varied from run to run and between decoders. The Makefile maps the SDK's rand() here (-Drand=cutepi_rand):

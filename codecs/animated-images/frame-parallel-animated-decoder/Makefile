@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # cutepianimdec as a standalone GStreamer plugin. See README.md in this folder, and ../../../tools/plugin.mk for the targets.
 PLUGIN := libgstcutepianimdec.so
 SRCS := animdec.c

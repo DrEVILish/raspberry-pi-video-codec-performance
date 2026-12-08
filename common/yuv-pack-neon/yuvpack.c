@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepiyuvpack: 10-bit 4:2:0/4:2:2 and 8-bit 4:2:2 frames to 8-bit I420, one NEON pass.
  *
  * kmssink cannot allocate display buffers for 4:2:2 (its pool fails to activate), so on the KMS wall a ProRes or

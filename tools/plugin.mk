@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Shared build rules for the GStreamer plugins in this repository.
 #
 # Each plugin folder has a three-line Makefile that sets PLUGIN, SRCS, PKGS and ELEMENT and includes this file.

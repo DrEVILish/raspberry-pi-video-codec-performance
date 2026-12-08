@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepibob: interlaced video to one picture per field, on the CPU with NEON
  * (DESIGN §12.16).
  *

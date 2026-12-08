@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #ifndef SSE2NEON_H
 #define SSE2NEON_H
 

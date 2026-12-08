@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepisysdmabuf: software-decoded frames (system memory) into dmabufs the GPU wall imports, by one CPU copy.
  *
  * On the GPU wall a software decoder's frames went through the ISP (v4l2convert): GStreamer copies each frame into

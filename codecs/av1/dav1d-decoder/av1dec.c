@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepidav1ddec: AV1 decoding with dav1d, as a GStreamer video decoder.
  *
  * GStreamer on Debian trixie has only libaom for AV1 (av1dec, 34 fps at 1080p on a Pi 4); dav1d decodes the same

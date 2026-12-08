@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepiqtmkvparse: QuickTime codecs in Matroska (DESIGN §12.16).
  *
  * Matroska carries QuickTime codecs (HAP, DNxHR/DNxHD, QuickTime Animation) as

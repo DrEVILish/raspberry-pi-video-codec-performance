@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* MMX (64-bit __m64) intrinsics the CineForm SDK uses and sse2neon does not provide, on NEON 64-bit vectors.
  * __m64 is sse2neon's int64x1_t. Semantics follow Intel's definitions (saturation, shift counts past the lane
  * width giving 0, or the sign for arithmetic shifts). MIT/Apache-2.0, as the SDK. */

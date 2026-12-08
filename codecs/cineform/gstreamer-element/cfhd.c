@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* cutepicfhddec: CineForm decoding with the GoPro CineForm SDK (third_party/cineform-sdk, ported to AArch64).
  *
  * FFmpeg's decoder (avdec_cfhd) does 19-23 fps for 1080p CineForm on a Pi 4; the SDK does 48 on one core. Its own

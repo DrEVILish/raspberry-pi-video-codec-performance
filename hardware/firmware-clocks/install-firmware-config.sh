@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # install-firmware-config.sh: hold the Raspberry Pi 4's video codec clocks at their stock maximum (and optionally
 # overclock), by adding a marked block to /boot/firmware/config.txt.
 #   sudo ./install-firmware-config.sh               codec-clocks.txt: H.264, ISP and core clock floors at stock max
