@@ -4,8 +4,8 @@
  *
  * decodebin picks pngdec, which decodes one frame at a time: 21-22 ms a 1080p
  * RGBA frame on a Pi 4, so a 1080p60 PNG video (alpha or not) played at 33-39
- * fps. Every frame is a complete PNG, so N workers decode frames in parallel
- * with libpng's simplified API (straight into the output buffer: any colour
+ * fps. Every frame is a complete PNG, so N workers decode frames in parallel:
+ * plain 8-bit RGB/RGBA with fast_png.h, everything else with libpng's simplified API (straight into the output buffer: any colour
  * type, palette transparency and 16-bit to 8-bit straight-alpha RGBA) and the
  * element finishes them in order. libpng16 is loaded at run time (the runtime
  * package has no headers); stills (framerate 0/1) are not taken: they keep
@@ -13,12 +13,14 @@
 #include <dlfcn.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
+#include "../../../common/aligned_pool.h"
 #include <string.h>
+#include "fast_png.h"
 
 GST_DEBUG_CATEGORY_STATIC (pngvdec_debug);
 #define GST_CAT_DEFAULT pngvdec_debug
 
-#define MAX_WORKERS 4
+#define MAX_WORKERS 32
 
 /* libpng 1.6's simplified API (png.h: png_image, PNG_IMAGE_VERSION 1). */
 typedef struct {
@@ -48,12 +50,14 @@ typedef struct {
 typedef struct {
   CutepiPngvDec *self;
   GThread *thread;
+  FastPngScratch scratch;
   gboolean quit;
 } Worker;
 
 struct _CutepiPngvDec {
   GstVideoDecoder parent;
-  gint n_workers;
+  gint n_workers;    /* 0 = auto (number of online CPUs) */
+  gint n_active;
   Worker workers[MAX_WORKERS];
   GQueue pending;    /* Jobs in decode order */
   GQueue todo;       /* the ones no worker has taken yet: any free worker takes the next */
@@ -86,16 +90,22 @@ worker_main (gpointer data)
     if (w->quit) break;
     Job *j = g_queue_pop_head (&self->todo);
     g_mutex_unlock (&self->lock);
-    png_image_t im = { 0 };
-    im.version = PNG_IMAGE_VERSION_1;
-    gboolean ok = L.begin (&im, j->in.data, j->in.size) &&
-        im.width == (guint32) GST_VIDEO_FRAME_WIDTH (&j->out) && im.height == (guint32) GST_VIDEO_FRAME_HEIGHT (&j->out);
-    if (ok) {
-      im.format = PNG_FORMAT_RGBA_;
-      ok = L.finish (&im, NULL, GST_VIDEO_FRAME_PLANE_DATA (&j->out, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&j->out, 0), NULL);
+    gboolean ok = fast_png_decode_rgba (&w->scratch, j->in.data, j->in.size,
+          (guint32) GST_VIDEO_FRAME_WIDTH (&j->out), (guint32) GST_VIDEO_FRAME_HEIGHT (&j->out),
+          GST_VIDEO_FRAME_PLANE_DATA (&j->out, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&j->out, 0));
+    if (!ok) {
+      png_image_t im = { 0 };
+      im.version = PNG_IMAGE_VERSION_1;
+      ok = L.begin (&im, j->in.data, j->in.size) &&
+          im.width == (guint32) GST_VIDEO_FRAME_WIDTH (&j->out) && im.height == (guint32) GST_VIDEO_FRAME_HEIGHT (&j->out);
+      if (ok) {
+        im.format = PNG_FORMAT_RGBA_;
+        im.flags |= 4;          /* PNG_IMAGE_FLAG_16BIT_sRGB: else 16-bit pixels are taken for linear light */
+        ok = L.finish (&im, NULL, GST_VIDEO_FRAME_PLANE_DATA (&j->out, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&j->out, 0), NULL);
+      }
+      if (!ok) g_strlcpy (j->message, im.message[0] ? im.message : "size differs from the stream", sizeof (j->message));
+      L.free (&im);
     }
-    if (!ok) g_strlcpy (j->message, im.message[0] ? im.message : "size differs from the stream", sizeof (j->message));
-    L.free (&im);
     g_mutex_lock (&self->lock);
     j->ok = ok;
     j->done = TRUE;
@@ -105,12 +115,21 @@ worker_main (gpointer data)
   return NULL;
 }
 
+static gint
+resolve_n_workers (CutepiPngvDec * self)
+{
+  if (self->n_workers > 0)
+    return CLAMP (self->n_workers, 1, MAX_WORKERS);
+  return CLAMP ((gint) g_get_num_processors (), 1, MAX_WORKERS);
+}
+
 static gboolean
 p_start (GstVideoDecoder * dec)
 {
   CutepiPngvDec *self = (CutepiPngvDec *) dec;
   self->negotiated = FALSE;
-  for (int i = 0; i < self->n_workers; i++) {
+  self->n_active = resolve_n_workers (self);
+  for (int i = 0; i < self->n_active; i++) {
     Worker *w = &self->workers[i];
     w->self = self; w->quit = FALSE;
     w->thread = g_thread_new ("pngv-decode", worker_main, w);
@@ -160,11 +179,16 @@ p_stop (GstVideoDecoder * dec)
   for (int i = 0; i < MAX_WORKERS; i++) self->workers[i].quit = TRUE;
   g_cond_broadcast (&self->cond);
   g_mutex_unlock (&self->lock);
-  for (int i = 0; i < MAX_WORKERS; i++)
+  for (int i = 0; i < MAX_WORKERS; i++) {
     if (self->workers[i].thread) { g_thread_join (self->workers[i].thread); self->workers[i].thread = NULL; }
+    fast_png_scratch_free (&self->workers[i].scratch);
+  }
+  self->n_active = 0;
   if (self->input_state) { gst_video_codec_state_unref (self->input_state); self->input_state = NULL; }
   return TRUE;
 }
+
+static GstFlowReturn finish_all (CutepiPngvDec * self);
 
 static gboolean
 p_set_format (GstVideoDecoder * dec, GstVideoCodecState * state)
@@ -172,10 +196,12 @@ p_set_format (GstVideoDecoder * dec, GstVideoCodecState * state)
   CutepiPngvDec *self = (CutepiPngvDec *) dec;
   /* The caps allow 16384 x 16384 (1 GiB a frame, and the pool holds a dozen): refuse more than 32 megapixels. */
   if ((guint64) state->info.width * state->info.height > (32u << 20)) return FALSE;
+  finish_all (self);            /* pictures of the old size, under the old caps */
   if (self->input_state) gst_video_codec_state_unref (self->input_state);
   self->input_state = gst_video_codec_state_ref (state);
   GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, GST_VIDEO_FORMAT_RGBA,
       state->info.width, state->info.height, state);
+  if (!st) return FALSE;        /* GStreamer refuses the size */
   gst_video_codec_state_unref (st);
   self->negotiated = gst_video_decoder_negotiate (dec);
   return self->negotiated;
@@ -213,11 +239,11 @@ static GstFlowReturn
 p_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
 {
   CutepiPngvDec *self = (CutepiPngvDec *) dec;
-  /* Two frames a worker in flight: a worker that finishes while the oldest frame is still being decoded starts
-   * the next one instead of waiting (one a worker, round-robin, left a quarter of the time idle). */
+  /* Two frames more than workers in flight: a worker that finishes while the oldest frame is still being decoded
+   * starts the next one instead of waiting. A 2160p frame is 33 MB, so not more than that. */
   for (;;) {
     g_mutex_lock (&self->lock);
-    gboolean busy = self->pending.length >= 2 * (guint) self->n_workers;
+    gboolean busy = self->pending.length >= (guint) self->n_active + 2;
     g_mutex_unlock (&self->lock);
     if (!busy) break;
     GstFlowReturn r = finish_oldest (self);
@@ -261,17 +287,9 @@ p_finish (GstVideoDecoder * dec)
 static gboolean
 p_decide_allocation (GstVideoDecoder * dec, GstQuery * q)
 {
-  /* Enough output buffers for every worker plus what downstream holds. */
-  if (!GST_VIDEO_DECODER_CLASS (cutepi_pngv_dec_parent_class)->decide_allocation (dec, q)) return FALSE;
-  if (gst_query_get_n_allocation_pools (q) > 0) {
-    GstBufferPool *pool; guint size, min, max;
-    gst_query_parse_nth_allocation_pool (q, 0, &pool, &size, &min, &max);
-    min = MAX (min, 2 * (guint) ((CutepiPngvDec *) dec)->n_workers + 4);
-    if (max && max < min) max = min;
-    gst_query_set_nth_allocation_pool (q, 0, pool, size, min, max);
-    if (pool) gst_object_unref (pool);
-  }
-  return TRUE;
+  cutepi_align_query (q);
+  cutepi_pool_query (q, (guint) ((CutepiPngvDec *) dec)->n_active + 4);  /* the workers', and what downstream holds */
+  return GST_VIDEO_DECODER_CLASS (cutepi_pngv_dec_parent_class)->decide_allocation (dec, q);
 }
 
 static void
@@ -307,7 +325,8 @@ cutepi_pngv_dec_class_init (CutepiPngvDecClass * k)
   ok->get_property = p_get_property;
   ok->finalize = p_finalize;
   g_object_class_install_property (ok, PROP_N_WORKERS, g_param_spec_int ("n-workers", "Workers",
-          "Frames decoded in parallel", 1, MAX_WORKERS, 4, G_PARAM_READWRITE | G_PARAM_CONSTRUCT | G_PARAM_STATIC_STRINGS));
+          "Frames decoded in parallel (0: auto, one per CPU)", 0, MAX_WORKERS, 0,
+          G_PARAM_READWRITE | G_PARAM_CONSTRUCT | G_PARAM_STATIC_STRINGS));
   gst_element_class_add_static_pad_template (ek, &sink_tmpl);
   gst_element_class_add_static_pad_template (ek, &src_tmpl);
   gst_element_class_set_static_metadata (ek, "CuTePi PNG video decoder", "Codec/Decoder/Video",
@@ -325,7 +344,7 @@ cutepi_pngv_dec_class_init (CutepiPngvDecClass * k)
 static void
 cutepi_pngv_dec_init (CutepiPngvDec * self)
 {
-  self->n_workers = 4;
+  self->n_workers = 0;
   g_mutex_init (&self->lock);
   g_cond_init (&self->cond);
   g_queue_init (&self->pending);

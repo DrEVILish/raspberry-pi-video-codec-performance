@@ -1,9 +1,23 @@
 # Animated GIF, APNG, animated WebP, AVIF sequences and JPEG XL animations in GStreamer, with alpha: cutepianimdec
 
-One GStreamer decoder for the five animated image formats. GStreamer 1.26 (Debian trixie, Raspberry Pi OS) plays
+One GStreamer decoder for the five animated image formats.
+
+**2160p on a Pi 4 (`cutepianimdec`, ARM 2.0 GHz, decode only into `fakevideosink sync=false`):**
+
+| Format | Element | BBB before | BBB now | Ritual before | Ritual now |
+|---|---|---|---|---|---|
+| GIF | `cutepianimdec` | - | 63-64 | - | 20 |
+| AVIF (synthetic clip) | `cutepianimdec` | - | 30 | - | - |
+| APNG | `cutepianimdec` | (did not open when named `.png`) | 17 | - | 18 |
+| WebP animated | `cutepianimdec` | 13.7 | 16.4 | 10.6 | 10.6 |
+| JPEG XL | `cutepianimdec` | 3.4 | 3.5 | - | 3.4 |
+
+Only GIF on the easy clip reaches 2160p60; the others do not. Method and clip sources: [`PERFORMANCE-REPORT.md`](../../PERFORMANCE-REPORT.md).
+
+**Earlier 1080p measurements (first version, synthetic clips, Raspberry Pi 4):** GStreamer 1.26 (Debian trixie, Raspberry Pi OS) plays
 them slowly or not at all:
 
-| Format | Stock GStreamer | `cutepianimdec`, 1080p on a Raspberry Pi 4 |
+| Format | Stock GStreamer | `cutepianimdec`, 1080p on a Raspberry Pi 4 (first version) |
 |---|---|---|
 | Animated GIF | `avdec_gif`, one thread, ~33-35 fps | **87-92 fps** (106 with alpha): frames LZW-decoded in parallel, composited in order |
 | Animated WebP | `webpdec` stills only; libwebp's `WebPAnimDecoder` 12 fps | **45.7 fps** (42.0 with alpha): libwebp demux API, frames in parallel |
@@ -12,21 +26,24 @@ them slowly or not at all:
 | JPEG XL (still and animated) | "Could not determine type of stream" | **plays**, with alpha (libjxl, its own threads) |
 
 **How it works:**
-- **Input:** the whole file is collected, then frames are decoded and pushed in order with their own timestamps
-  and durations.
-- **Output:** straight-alpha RGBA, one buffer per frame, from a pool.
-- **Parallel formats:** in GIF, WebP and APNG every frame's compressed data is a complete image of its region (only
-  compositing depends on earlier frames), so worker threads decode frames ahead into a ring and one task composites
-  them in order.
+- **Progressive streaming input:** decodes and pushes frames as chunks arrive (over `filesrc` or HTTP) before EOS for
+  GIF, APNG, WebP, faststart AVIF, and JPEG XL, with each frame's own timestamp and duration.
+- **Output:** straight-alpha `RGBA` (or zero-copy `I420` for opaque 8-bit AVIF sequences when downstream accepts it),
+  one buffer per frame, from a pool.
+- **Parallel formats (GIF, WebP, APNG):** every frame's compressed data is a complete image of its region (only
+  compositing depends on earlier frames), so worker threads (default: one per CPU core, up to 16; override with
+  `CUTEPI_ANIM_WORKERS`) decode frames ahead into a ring and one task composites them in order.
 - **Size limits:** a canvas or frame above 32 megapixels (and a file above 512 MB) is refused with an error: the work buffers are sized from numbers in the file.
 - **Few passes over the picture:** beside four decode workers the memory bus is the limit (one copy of a 1080p RGBA
-  frame costs 5-14 ms), so a WebP or APNG frame that replaces its region is decoded straight into its place in the
-  output buffer, and the compositor copies from the previous frame only what lies outside the new one. Opaque WebP
-  and APNG frames count as replacing (blending them is the same thing). GIF codes are read 8 bytes at a time and
-  each LZW string is copied from where it already is in the output. Same pictures, byte for byte; on one test Pi, 1080p `testsrc2`
-  clips went from 60 to 99 fps (GIF), 75 to 125 (APNG) and 58 to 94 (WebP).
-- **Sequential formats:** AVIF and JPEG XL frames depend on earlier ones, so their libraries decode in order, with
-  their own threads.
+  frame costs 5-14 ms), so on kept buffers only the changed part of a picture is redone (GIF, WebP, APNG), and soft
+  transparency rounds exactly like libwebp / FFmpeg. APNG uses [`common/fast_png.h`](../../common/fast_png.h) (two
+  rows unfiltered at once, faster streaming inflate), falling back to `libpng16`. GIF codes are read 8 bytes at a
+  time and each LZW string is copied from where it already is in the output. Same pictures, byte for byte; in an
+  earlier 1080p `testsrc2` round on a Pi 4, clips went from 60 to 99 fps (GIF), 75 to 125 (APNG) and 58 to 94 (WebP).
+- **Sequential formats (AVIF, JPEG XL):** frames depend on earlier ones, so their libraries decode in order with
+  their own threads. Both handle premultiplied alpha (unpremultiplied to straight-alpha RGBA) and react immediately
+  to stop and seek. AVIF defaults to BT.601 when the file names no matrix (as libavif), and damaged or changing sizes
+  no longer read past the picture.
 - **Seeking:** TIME seeks (loops) restart the decode and skip to the frame shown at the target time.
 
 **Correctness**, checked against the reference decoders:
@@ -36,8 +53,8 @@ them slowly or not at all:
 - JPEG XL against the libjxl conformance samples.
 
 **Type finders:**
-- It registers type finders for APNG, AVIF and JPEG XL at `primary + 1`. Without them, GStreamer types an APNG as a
-  plain PNG and doesn't know the other two.
+- Registers an APNG type finder at `primary + 20` (above GStreamer's PNG finder, so APNG files named `.png` are
+  recognised as `video/x-apng`) and AVIF / JPEG XL type finders at `primary + 1`.
 - The element registers at `primary + 1`, so `playbin` picks it.
 
 **Runtime libraries, no `-dev` packages:**

@@ -12,21 +12,24 @@ Turns interlaced video (two fields woven into each frame) into **one progressive
 **Why it's faster** ([`../../hardware/`](../../hardware/README.md#4-uncached-memory-read-it-once)):
 - **One read of the source.** A hardware decoder's frames sit in uncached (write-combined) memory, where CPU reads
   are slow. `deinterlace` reads every source row twice. `cutepibob` copies each row once into a cached three-row ring
-  and writes both output pictures from there, in one NEON pass (`vrhaddq_u8`, 16 pixels an instruction).
+  and writes both output pictures from there, in one multi-band (up to 4 threads) NEON / AVX2 / SSE2 pass (`vrhaddq_u8`, 16 pixels an instruction on NEON).
 - **No copy on the way in.** It answers the allocation query with video meta, so the decoder hands over its own
   buffers.
 
 **Formats:** I420, YV12, Y42B, Y444, NV12, NV21, GRAY8, A420, A444, GBR, GBRA, AYUV, RGBA, BGRA, ARGB, ABGR, RGBx,
-BGRx, xRGB, xBGR, RGB, BGR, YUY2, UYVY, YVYU: any 8-bit layout whose planes are rows of bytes, alpha included.
+BGRx, xRGB, xBGR, RGB, BGR, YUY2, UYVY, YVYU: any 8-bit layout whose planes are rows of bytes, alpha included
+(including odd-width `YUY2`).
 
 **Properties:**
 
 | Property | Default | Meaning |
 |---|---|---|
-| `tff` | the stream's field order, else `true` | top field first. Leave it unset and the element follows the stream's own field order (when the caps carry it); set it to override. `false` for bottom-field-first material: ffprobe `field_order` `bb`, or `tb` (coded top first, displayed bottom first) |
-| `dmabuf` | `false` | write the pictures into contiguous **CMA dma-heap** buffers (`/dev/dma_heap/linux,cma`) and output `video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=YU12`. A GPU or a display plane can then use them without another copy. **I420 input only.** Strides: luma 64 bytes, chroma 32 |
+| `tff` | the stream's field order, else `true` | top field first. Leave it unset and the element follows the stream's field order from the caps, or from each picture's flags when the caps do not say it; set it to override. `false` for bottom-field-first material: ffprobe `field_order` `bb`, or `tb` (coded top first, displayed bottom first) |
+| `dmabuf` | `false` | write the pictures into contiguous **CMA dma-heap** buffers (`/dev/dma_heap/linux,cma`) and output `video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=YU12`. A GPU or a display plane can then use them without another copy. **I420 input only.** Strides: luma 64 bytes, chroma 32. Returns an error instead of freezing if DMA memory runs out |
 
 Timestamps: the first picture of a frame keeps its PTS, the second gets PTS + duration/2; each lasts half a frame.
+Stop no longer hangs while the application holds output pictures, and stop-and-play-again is checked by
+[`tools/restart-test.c`](../../tools/restart-test.c).
 
 ## Install
 

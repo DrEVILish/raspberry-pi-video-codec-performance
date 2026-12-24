@@ -1,14 +1,33 @@
-# Theora on the Raspberry Pi 4: libtheora is single-threaded (69 fps at 1080p); FFmpeg's decoder is 2.4× faster but not in GStreamer
+# Theora on the Raspberry Pi 4: frame-threaded `cutepitheoradec`
 
-| 1080p Theora (q 7), Pi 4, flat out | fps |
-|---|---|
-| GStreamer `theoradec` (libtheora, one thread) | 68.9 |
-| FFmpeg's theora decoder (frame threads), `ffmpeg -i in.ogv -f null -` | 166 |
+**2160p on a Pi 4 (`cutepitheoradec`, `make tuned`, ARM 2.0 GHz, decode only into `fakevideosink sync=false`):**
 
-- **No faster decoder in GStreamer.** gst-libav deliberately doesn't expose FFmpeg's Theora decoder (its source:
-  "Use libtheora until theora decoder is fixed"), so in GStreamer `theoradec` is the only option.
-- **It plays,** but with little margin: 1080p60 needs 60. Another busy process on the cores (thumbnails, an import)
-  makes it drop frames. Run background work at low priority with one thread
-  ([`../docs/background-work.md`](../../docs/background-work.md)).
-- **Not done:** a GStreamer element on FFmpeg's Theora decoder (gst-libav plus a one-line change, or a small element
-  against `libavcodec`, as [`../av1/`](../av1/) does for dav1d).
+| Codec | Element | BBB before | BBB now | Ritual before | Ritual now |
+|---|---|---|---|---|---|
+| Theora | `cutepitheoradec` | - | 76-78 | - | 44 |
+
+Reaches 2160p60 on the easy clip only (misses on Ritual). Method and clip sources: [`PERFORMANCE-REPORT.md`](../../PERFORMANCE-REPORT.md).
+
+**Earlier 1080p measurements (synthetic clip, q 7, flat out):**
+
+| 1080p Theora (q 7), flat out | Pi 4 fps | x86-64 PC fps (i9-12900H, 16 threads) |
+|---|---|---|
+| GStreamer `theoradec` (`libtheora`, one thread) | 68.9 | 570 |
+| FFmpeg's Theora decoder, `ffmpeg` command line (frame threads) | **166** (2.4×) | not measured |
+| `cutepitheoradec` (same decoder, as a GStreamer element) | not measured | **1612** (2.8×) |
+
+- **Why:** gst-libav deliberately doesn't expose FFmpeg's Theora decoder, so stock GStreamer only has single-threaded `theoradec`. `cutepitheoradec` ([`common/zero-copy-ffmpeg-decoder/`](../../common/zero-copy-ffmpeg-decoder/)) wraps `libavcodec`'s frame-threaded `theora` decoder at `primary + 1` (257), so `playbin` / `decodebin` pick it automatically with **byte-identical** decoded output (`I420`, `Y42B`, `Y444`).
+- **Fix:** cropped Theora pictures are no longer described as larger than their buffer.
+
+## Install and use
+
+```sh
+sudo apt install build-essential pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libavcodec-dev libavutil-dev
+cd common/zero-copy-ffmpeg-decoder
+make tuned && make check && make install      # or: sudo make install-system
+gst-launch-1.0 playbin uri=file:///path/to/video.ogv
+```
+
+| Property | Default | Meaning |
+|---|---|---|
+| `n-threads` | 0 | FFmpeg frame threads (`0`: auto, up to 16) |

@@ -1,0 +1,595 @@
+--- a/libavcodec/aarch64/Makefile
++++ b/libavcodec/aarch64/Makefile
+@@ -1,3 +1,6 @@
++OBJS-$(CONFIG_PRORES_DECODER)           += aarch64/proresdsp_init_aarch64.o
++OBJS-$(CONFIG_WMV2DSP)                  += aarch64/wmv2dsp_init_aarch64.o
++OBJS-$(CONFIG_VP3DSP)                   += aarch64/vp3dsp_init_aarch64.o
+ # subsystems
+ OBJS-$(CONFIG_AC3DSP)                   += aarch64/ac3dsp_init_aarch64.o
+ OBJS-$(CONFIG_FDCTDSP)                  += aarch64/fdctdsp_init_aarch64.o
+--- a/libavcodec/aarch64/simple_idct_neon.S
++++ b/libavcodec/aarch64/simple_idct_neon.S
+@@ -153,6 +153,22 @@
+         trn2            \y4\().4s, v17.4s, v19.4s
+ .endm
+ 
++// Rows 4-7: mostly empty in real video, and then their result is 0 too.
++.macro idct_lower_rows
++        ldp             q28, q29, [x2]
++        ldp             q30, q31, [x2, #32]
++        orr             v5.16b, v28.16b, v29.16b
++        orr             v6.16b, v30.16b, v31.16b
++        orr             v5.16b, v5.16b, v6.16b
++        umaxv           s5, v5.4s
++        fmov            w3, s5
++        cbz             w3, 8f
++        idct_row4_neon  v28, v29, v30, v31, 2
++        b               9f
++8:      add             x2, x2, #64
++9:
++.endm
++
+ .macro declare_idct_col4_neon i, l
+ function idct_col4_neon\i
+         dup             v23.4h, z4c
+@@ -226,7 +242,7 @@
+         idct_start      x2
+ 
+         idct_row4_neon  v24, v25, v26, v27, 1
+-        idct_row4_neon  v28, v29, v30, v31, 2
++        idct_lower_rows
+         bl              idct_col4_neon1
+ 
+         sqshrun         v1.8b,  v7.8h, #COL_SHIFT-16
+@@ -264,7 +280,7 @@
+         idct_start      x2
+ 
+         idct_row4_neon  v24, v25, v26, v27, 1
+-        idct_row4_neon  v28, v29, v30, v31, 2
++        idct_lower_rows
+         bl              idct_col4_neon1
+ 
+         sshr            v1.8h, v7.8h, #COL_SHIFT-16
+@@ -329,7 +345,7 @@
+ 
+         mov             x2,  x0
+         idct_row4_neon  v24, v25, v26, v27, 1
+-        idct_row4_neon  v28, v29, v30, v31, 2
++        idct_lower_rows
+         sub             x2, x2, #128
+         bl              idct_col4_neon1
+ 
+--- a/libavcodec/dnxhddec.c
++++ b/libavcodec/dnxhddec.c
+@@ -49,6 +49,8 @@
+     int errors;
+     /** -1:not set yet  0:off=RGB  1:on=YUV  2:variable */
+     int format;
++    uint8_t *strip;     ///< 16 lines of all planes, see dnxhd_decode_row()
++    unsigned strip_size;
+ } RowContext;
+ 
+ typedef struct DNXHDContext {
+@@ -68,6 +70,7 @@
+     IDCTDSPContext idsp;
+     uint8_t permutated_scantable[64];
+     const CIDEntry *cid_table;
++    struct { int16_t level; uint8_t run, len; } ac_tab[1 << 12];  /* len 0: longer than 12 bits; run 255: end of block */
+     int bit_depth; // 8, 10, 12 or 0 if not initialized at all.
+     int is_444;
+     int alpha;
+@@ -149,6 +152,27 @@
+                  ctx->cid_table->run, 1, 1, 0)) < 0)
+             goto out;
+ 
++        {   /* one lookup for level, sign and run together */
++            const int index_bits = bitdepth > 8 ? 6 : 4;
++            for (unsigned w = 0; w < 1 << 12; w++) {
++                uint8_t b[16] = { w >> 4, w << 4 };
++                GetBitContext gb;
++                int k, run = 0, lev, fl, sign;
++                init_get_bits8(&gb, b, 8);
++                ctx->ac_tab[w].len = 0;
++                k = get_vlc2(&gb, ctx->ac_vlc.table, DNXHD_VLC_BITS, 2);
++                if (k < 0 || get_bits_count(&gb) > 12) continue;
++                if (k == cid_table->eob_index) {
++                    ctx->ac_tab[w].run = 255; ctx->ac_tab[w].len = get_bits_count(&gb); continue;
++                }
++                lev = cid_table->ac_info[2 * k]; fl = cid_table->ac_info[2 * k + 1];
++                sign = get_bits1(&gb);
++                if (fl & 1) lev += get_bits(&gb, index_bits) << 7;
++                if (fl & 2) run = get_vlc2(&gb, ctx->run_vlc.table, DNXHD_VLC_BITS, 2);
++                if (run < 0 || get_bits_count(&gb) > 12) continue;
++                ctx->ac_tab[w].level = sign ? -lev : lev; ctx->ac_tab[w].run = run + 1; ctx->ac_tab[w].len = get_bits_count(&gb);
++            }
++        }
+         ctx->cid = cid;
+     }
+     ret = 0;
+@@ -370,7 +394,7 @@
+     int ret = 0;
+     OPEN_READER(bs, &row->gb);
+ 
+-    ctx->bdsp.clear_block(block);
++    memset(block, 0, 64 * sizeof(*block));
+ 
+     if (!ctx->is_444) {
+         if (n & 2) {
+@@ -407,6 +431,26 @@
+ 
+     i = 0;
+ 
++    const int bias = level_bias;
++    while (row->gb.size_in_bits - (int)bs_index >= 64) { /* 57 bits or more: enough for 4 codes */
++        uint64_t w = AV_RB64(row->gb.buffer + (bs_index >> 3)) << (bs_index & 7);
++        for (int k = 0; k < 4; k++) {
++            unsigned t = w >> 52;
++            int len = ctx->ac_tab[t].len, run = ctx->ac_tab[t].run;
++            if (!len) goto slow;
++            bs_index += len; w <<= len;
++            if (run == 255) goto error;
++            i += run;
++            if (i > 63) { av_log(ctx->avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", n, i); ret = -1; goto error; }
++            sign = ctx->ac_tab[t].level >> 31;
++            level = (ctx->ac_tab[t].level ^ sign) - sign;
++            level = level * scale[i] + (scale[i] >> 1);
++            if (bias < 32 || weight_matrix[i] != bias) level += bias;
++            level >>= level_shift;
++            block[ctx->permutated_scantable[i]] = (level ^ sign) - sign;
++        }
++    }
++slow:
+     UPDATE_CACHE(bs, &row->gb);
+     GET_VLC(index1, bs, &row->gb, ctx->ac_vlc.table,
+             DNXHD_VLC_BITS, 2);
+@@ -603,13 +647,35 @@
+         row->errors++;
+         return ret;
+     }
++    AVFrame *frame = data, strip = *frame;
++    int planes = 0;
++    if (!ctx->mbaff && !(frame->flags & AV_FRAME_FLAG_INTERLACED)) {
++        /* Blocks written straight to the picture make the CPU read all of its memory first: decode 16 lines in the
++         * cache and write them out as whole lines. */
++        int luma = ctx->mb_width * 16 << (ctx->bit_depth >= 10), chroma = luma >> !ctx->is_444;
++        av_fast_malloc(&row->strip, &row->strip_size, 16 * (luma + 2 * chroma));
++        if (row->strip) {
++            planes = 3;
++            strip.linesize[0] = luma;
++            strip.linesize[1] = strip.linesize[2] = chroma;
++            strip.data[0] = row->strip;
++            strip.data[1] = strip.data[0] + 16 * luma;
++            strip.data[2] = strip.data[1] + 16 * chroma;
++        }
++    }
+     for (x = 0; x < ctx->mb_width; x++) {
+-        int ret = dnxhd_decode_macroblock(ctx, row, data, x, rownb);
++        ret = dnxhd_decode_macroblock(ctx, row, planes ? &strip : frame, x, planes ? 0 : rownb);
+         if (ret < 0) {
+             row->errors++;
+-            return ret;
++            break;
+         }
+     }
++    for (int p = 0; p < planes; p++)    /* after an error: the macroblocks before it */
++        for (int y = 0; y < 16 && x; y++)
++            memcpy(frame->data[p] + (16 * rownb + y) * (ptrdiff_t)frame->linesize[p],
++                   strip.data[p] + y * strip.linesize[p], strip.linesize[p] / ctx->mb_width * x);
++    if (ret < 0)
++        return ret;
+ 
+     return 0;
+ }
+@@ -718,6 +784,8 @@
+     ff_vlc_free(&ctx->dc_vlc);
+     ff_vlc_free(&ctx->run_vlc);
+ 
++    for (int i = 0; ctx->rows && i < avctx->thread_count; i++)
++        av_freep(&ctx->rows[i].strip);
+     av_freep(&ctx->rows);
+ 
+     return 0;
+--- a/libavcodec/h263dec.c
++++ b/libavcodec/h263dec.c
+@@ -555,7 +555,8 @@
+     if ((ret = ff_mpv_frame_start(s, avctx)) < 0)
+         return ret;
+ 
+-    if (!h->divx_packed)
++    /* WMV2 does this after its second header, which holds state for the next frame */
++    if (!h->divx_packed && s->msmpeg4_version != MSMP4_WMV2)
+         ff_thread_finish_setup(avctx);
+ 
+     if (avctx->hwaccel) {
+@@ -574,8 +575,10 @@
+ #if CONFIG_WMV2_DECODER
+     if (h->c.msmpeg4_version == MSMP4_WMV2) {
+         ret = ff_wmv2_decode_secondary_picture_header(h);
+-        if (ret < 0)
++        if (ret < 0) {
++            ff_thread_progress_report(&s->cur_pic.ptr->progress, INT_MAX);
+             return ret;
++        }
+         if (ret == 1)
+             goto frame_end;
+     }
+--- a/libavcodec/mpegvideo_dec.c
++++ b/libavcodec/mpegvideo_dec.c
+@@ -885,6 +885,11 @@
+ 
+     off = ((FFMAX(-my_min, my_max) << qpel_shift) + 63) >> 6;
+ 
++    /* WMV2: its motion filter reads 2 more lines, and the loop filter of the row below still changes this one.
++     * mb_height waits for the whole frame. */
++    if (s->msmpeg4_version == MSMP4_WMV2)
++        return FFMIN(s->mb_y + off + 2, s->mb_height);
++
+     return av_clip(s->mb_y + off, 0, s->mb_height - 1);
+ unhandled:
+     return s->mb_height - 1;
+--- a/libavcodec/proresdec.c
++++ b/libavcodec/proresdec.c
+@@ -42,6 +42,7 @@
+ #include "profiles.h"
+ #include "proresdec.h"
+ #include "proresdata.h"
++#include "libavutil/thread.h"
+ #include "thread.h"
+ 
+ #define ALPHA_SHIFT_16_TO_10(alpha_val) (alpha_val >> 6)
+@@ -130,9 +131,13 @@
+     }
+ }
+ 
++static av_cold void ac_init(void);
++static AVOnce ac_once = AV_ONCE_INIT;
++
+ static av_cold int decode_init(AVCodecContext *avctx)
+ {
+     ProresContext *ctx = avctx->priv_data;
++    ff_thread_once(&ac_once, ac_init);
+ 
+     avctx->bits_per_raw_sample = 10;
+ 
+@@ -486,8 +491,49 @@
+ }
+ 
+ // adaptive codebook switching lut according to previous run/level values
+-static const uint8_t run_to_cb[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
+-static const uint8_t lev_to_cb[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
++
++/* One lookup gives run, level and sign together for codes of up to ACB bits (0: longer, use the slow path):
++ * bits 0-5 length, 6-11 run + 1, 12-17 level with sign, 26-31 the class of the next code, 6 * run class + level class.
++ * 9 bits: a larger table is hit more often, but pushes the coefficients out of a 32 KB L1 cache. */
++#define ACB 9
++static DECLARE_ALIGNED(64, uint32_t, ac_tab)[36 << ACB];
++static const uint8_t run_cbs[6] = { 0x06, 0x05, 0x04, 0x29, 0x28, 0x4C };
++static const uint8_t lev_cbs[6] = { 0x04, 0x0A, 0x05, 0x06, 0x28, 0x4C };
++static const uint8_t run_cls[16] = { 0, 0, 1, 1, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5 };
++static const uint8_t lev_cls[10] = { 0, 1, 2, 3, 0, 4, 4, 4, 4, 5 };
++
++/* Decode one codeword from a window of left bits; returns its length, 0 when it does not fit. */
++static int cw(unsigned w, int left, int cb, int *val)
++{
++    int sw = cb & 3, rice = cb >> 5, ex = (cb >> 2) & 7, q = 0, bits;
++    while (q < left && !(w >> (left - 1 - q) & 1)) q++;
++    if (q >= left) return 0;
++    if (q > sw) {
++        bits = ex - sw + (q << 1);
++        if (bits > left) return 0;
++        *val = (w >> (left - bits)) - (1 << ex) + ((sw + 1) << rice);
++        return bits;
++    }
++    bits = q + 1 + rice;
++    if (bits > left) return 0;
++    *val = (q << rice) + (rice ? (w >> (left - bits)) & ((1 << rice) - 1) : 0);
++    return bits;
++}
++
++static av_cold void ac_init(void)
++{
++    for (int c = 0; c < 36; c++)
++        for (unsigned w = 0; w < 1 << ACB; w++) {
++            int run, lev, a = cw(w, ACB, run_cbs[c / 6], &run), b, left = ACB - a;
++            if (!a || !left || !(b = cw(w & ((1 << left) - 1), left, lev_cbs[c % 6], &lev)) || left - b < 1)
++                continue;
++            int sign = w >> (left - b - 1) & 1;
++            lev++;
++            if (lev > 31 || run > 62) continue;
++            ac_tab[(c << ACB) + w] = (a + b + 1) | (run + 1) << 6 | ((sign ? -lev : lev) & 63) << 12 |
++                                     (6u * run_cls[FFMIN(run, 15)] + lev_cls[FFMIN(lev, 9)]) << 26;
++        }
++}
+ 
+ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContext *gb,
+                                              int16_t *out, int blocks_per_slice)
+@@ -506,20 +552,40 @@
+     max_coeffs = 64 << log2_block_count;
+     block_mask = blocks_per_slice - 1;
+ 
+-    for (pos = block_mask;;) {
++    pos = block_mask;
++    const uint8_t *buf = gb->buffer, *scan = ctx->scan;
++    unsigned c = 6 * 2 + 2;
++    for (;;) {
++        while (gb->size_in_bits - (int)re_index >= 64) { /* 57 bits or more: enough for 6 codes */
++            uint64_t w = AV_RB64(buf + (re_index >> 3)) << (re_index & 7);
++            uint32_t e;
++#define ONE \
++            e = ac_tab[(c << ACB) + (w >> (64 - ACB))]; \
++            if (!e) goto slow; \
++            pos += e >> 6 & 63; \
++            if (pos >= max_coeffs) goto damaged; \
++            w <<= e & 63; re_index += e & 63; c = e >> 26; \
++            out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] = (int32_t)(e << 14) >> 26;
++            ONE ONE ONE ONE ONE ONE
++#undef ONE
++        }
++slow:
++        UPDATE_CACHE_32(re, gb);
+         bits_left = gb->size_in_bits - re_index;
+         if (bits_left <= 0 || (bits_left < 32 && !SHOW_UBITS(re, gb, bits_left)))
+             break;
+ 
+-        DECODE_CODEWORD(run, run_to_cb[FFMIN(run,  15)], LAST_SKIP_BITS);
++        DECODE_CODEWORD(run, run_cbs[c / 6], LAST_SKIP_BITS);
+         pos += run + 1;
+         if (pos >= max_coeffs) {
++damaged:
+             av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
+             return AVERROR_INVALIDDATA;
+         }
+ 
+-        DECODE_CODEWORD(level, lev_to_cb[FFMIN(level, 9)], SKIP_BITS);
++        DECODE_CODEWORD(level, lev_cbs[c % 6], SKIP_BITS);
+         level += 1;
++        c = 6 * run_cls[FFMIN(run, 15)] + lev_cls[FFMIN(level, 9)];
+ 
+         i = pos >> log2_block_count;
+ 
+@@ -532,6 +598,15 @@
+     return 0;
+ }
+ 
++/* Blocks are put together in a small buffer in the cache: writing them to the picture 16 bytes at a time makes the CPU
++ * read every line of the picture from memory first. */
++#define TMP_STRIDE 256
++static av_always_inline void copy_slice(uint16_t *dst, int stride, const uint16_t *tmp, int bytes)
++{
++    for (int y = 0; y < 16; y++)
++        memcpy((uint8_t *)dst + y * (ptrdiff_t)stride, (const uint8_t *)tmp + y * TMP_STRIDE, bytes);
++}
++
+ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
+                              uint16_t *dst, int dst_stride,
+                              const uint8_t *buf, unsigned buf_size,
+@@ -539,6 +614,8 @@
+ {
+     const ProresContext *ctx = avctx->priv_data;
+     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
++    LOCAL_ALIGNED_32(uint16_t, tmp, [16*TMP_STRIDE/2]);
++    uint16_t *put = tmp;
+     int16_t *block;
+     GetBitContext gb;
+     int i, blocks_per_slice = slice->mb_count<<2;
+@@ -556,13 +633,14 @@
+ 
+     block = blocks;
+     for (i = 0; i < slice->mb_count; i++) {
+-        ctx->prodsp.idct_put(dst, dst_stride, block+(0<<6), qmat);
+-        ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
+-        ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
+-        ctx->prodsp.idct_put(dst+4*dst_stride+8, dst_stride, block+(3<<6), qmat);
++        ctx->prodsp.idct_put(put, TMP_STRIDE, block+(0<<6), qmat);
++        ctx->prodsp.idct_put(put             +8, TMP_STRIDE, block+(1<<6), qmat);
++        ctx->prodsp.idct_put(put+4*TMP_STRIDE  , TMP_STRIDE, block+(2<<6), qmat);
++        ctx->prodsp.idct_put(put+4*TMP_STRIDE+8, TMP_STRIDE, block+(3<<6), qmat);
+         block += 4*64;
+-        dst += 16;
++        put += 16;
+     }
++    copy_slice(dst, dst_stride, tmp, slice->mb_count * 32);
+     return 0;
+ }
+ 
+@@ -573,6 +651,8 @@
+ {
+     ProresContext *ctx = avctx->priv_data;
+     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
++    LOCAL_ALIGNED_32(uint16_t, tmp, [16*TMP_STRIDE/2]);
++    uint16_t *put = tmp;
+     int16_t *block;
+     GetBitContext gb;
+     int i, j, blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+@@ -594,12 +674,13 @@
+     block = blocks;
+     for (i = 0; i < slice->mb_count; i++) {
+         for (j = 0; j < log2_blocks_per_mb; j++) {
+-            ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
+-            ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
++            ctx->prodsp.idct_put(put,              TMP_STRIDE, block+(0<<6), qmat);
++            ctx->prodsp.idct_put(put+4*TMP_STRIDE, TMP_STRIDE, block+(1<<6), qmat);
+             block += 2*64;
+-            dst += 8;
++            put += 8;
+         }
+     }
++    copy_slice(dst, dst_stride, tmp, slice->mb_count << (log2_blocks_per_mb + 3));
+     return 0;
+ }
+ 
+--- a/libavcodec/proresdsp.c
++++ b/libavcodec/proresdsp.c
+@@ -149,7 +149,9 @@
+         dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
+     }
+ 
+-#if ARCH_X86 && HAVE_X86ASM
++#if ARCH_AARCH64
++    ff_proresdsp_init_aarch64(dsp, bits_per_raw_sample);
++#elif ARCH_X86 && HAVE_X86ASM
+     ff_proresdsp_init_x86(dsp, bits_per_raw_sample);
+ #endif
+ 
+--- a/libavcodec/proresdsp.h
++++ b/libavcodec/proresdsp.h
+@@ -35,6 +35,7 @@
+ 
+ void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample);
+ 
++void ff_proresdsp_init_aarch64(ProresDSPContext *dsp, int bits_per_raw_sample);
+ void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sample);
+ 
+ #endif /* AVCODEC_PRORESDSP_H */
+--- a/libavcodec/vp3.c
++++ b/libavcodec/vp3.c
+@@ -2100,6 +2100,29 @@
+         for (; sb_y < slice_height; sb_y++) {
+             /* for each superblock in a row... */
+             for (int sb_x = 0; sb_x < slice_width; sb_x++) {
++                /* Superblocks in a row that are only copied: whole rows save the CPU reading the memory it overwrites. */
++                int run = 0;
++                for (; 4 * sb_y + 4 <= fragment_height && 4 * (sb_x + run) + 4 <= fragment_width; run++) {
++                    int j;
++                    for (j = 0; j < 16; j++)
++                        if (s->all_fragments[fragment_start + (4 * sb_y + (j >> 2)) * fragment_width +
++                                             4 * (sb_x + run) + (j & 3)].coding_method != MODE_COPY)
++                            break;
++                    if (j < 16)
++                        break;
++                }
++                if (run) {
++                    if (do_await)
++                        await_reference_row(s, &s->all_fragments[fragment_start + 4 * sb_y * fragment_width + 4 * sb_x], 0,
++                                            (16 * (4 * sb_y + 3)) >> s->chroma_y_shift);
++                    for (int row = 0; row < 32; row++) {
++                        ptrdiff_t at = (32 * sb_y + row) * stride + 32 * sb_x;
++                        memcpy(output_plane + at, last_plane + at, 32 * run);
++                    }
++                    sb_x += run - 1;
++                    continue;
++                }
++
+                 /* for each block in a superblock... */
+                 for (int j = 0; j < 16; j++) {
+                     int x        = 4 * sb_x + hilbert_offset[j][0];
+--- a/libavcodec/vp3dsp.c
++++ b/libavcodec/vp3dsp.c
+@@ -455,7 +455,9 @@
+     c->v_loop_filter = c->v_loop_filter_unaligned = vp3_v_loop_filter_8_c;
+     c->h_loop_filter = c->h_loop_filter_unaligned = vp3_h_loop_filter_8_c;
+ 
+-#if ARCH_ARM
++#if ARCH_AARCH64
++    ff_vp3dsp_init_aarch64(c);
++#elif ARCH_ARM
+     ff_vp3dsp_init_arm(c);
+ #elif ARCH_PPC
+     ff_vp3dsp_init_ppc(c);
+--- a/libavcodec/vp3dsp.h
++++ b/libavcodec/vp3dsp.h
+@@ -58,6 +58,7 @@
+ void ff_vp3dsp_idct10_add(uint8_t *dest, ptrdiff_t stride, int16_t *block);
+ 
+ void ff_vp3dsp_init(VP3DSPContext *c);
++void ff_vp3dsp_init_aarch64(VP3DSPContext *c);
+ void ff_vp3dsp_init_arm(VP3DSPContext *c);
+ void ff_vp3dsp_init_ppc(VP3DSPContext *c);
+ void ff_vp3dsp_init_x86(VP3DSPContext *c);
+--- a/libavcodec/wmv2dec.c
++++ b/libavcodec/wmv2dec.c
+@@ -34,6 +34,7 @@
+ #include "msmpeg4dec.h"
+ #include "qpeldsp.h"
+ #include "simple_idct.h"
++#include "thread.h"
+ #include "wmv2.h"
+ #include "wmv2data.h"
+ #include "wmv2dec.h"
+@@ -546,6 +547,8 @@
+     w->ms.esc3_level_length = 0;
+     w->ms.esc3_run_length   = 0;
+ 
++    ff_thread_finish_setup(h->c.avctx);
++
+     if (w->j_type) {
+         ff_intrax8_decode_picture(&w->x8, h->c.cur_pic.ptr,
+                                   &h->gb, &h->c.mb_x, &h->c.mb_y,
+@@ -808,6 +811,34 @@
+     return ff_mpv_decode_close(avctx);
+ }
+ 
++#if HAVE_THREADS
++static int wmv2_update_thread_context(AVCodecContext *dst, const AVCodecContext *src)
++{
++    WMV2DecContext *const w = dst->priv_data;
++    const WMV2DecContext *const w1 = src->priv_data;
++    int ret;
++
++    if (dst == src)
++        return 0;
++    ret = ff_mpeg_update_thread_context(dst, src);
++    if (ret < 0)
++        return ret;
++
++    w->ms.h.picture_number      = w1->ms.h.picture_number;
++    w->ms.h.c.no_rounding       = w1->ms.h.c.no_rounding;
++    w->ms.h.c.mspel             = w1->ms.h.c.mspel;
++    w->ms.mv_table_index        = w1->ms.mv_table_index;
++    w->ms.rl_table_index        = w1->ms.rl_table_index;
++    w->ms.rl_chroma_table_index = w1->ms.rl_chroma_table_index;
++    w->ms.dc_table_index        = w1->ms.dc_table_index;
++    w->ms.per_mb_rl_table       = w1->ms.per_mb_rl_table;
++    w->abt_type                 = w1->abt_type;
++    w->per_mb_abt               = w1->per_mb_abt;
++    w->cbp_table_index          = w1->cbp_table_index;
++    return 0;
++}
++#endif
++
+ const FFCodec ff_wmv2_decoder = {
+     .p.name         = "wmv2",
+     CODEC_LONG_NAME("Windows Media Video 8"),
+@@ -817,6 +848,7 @@
+     .init           = wmv2_decode_init,
+     .close          = wmv2_decode_end,
+     FF_CODEC_DECODE_CB(ff_h263_decode_frame),
+-    .p.capabilities = AV_CODEC_CAP_DRAW_HORIZ_BAND | AV_CODEC_CAP_DR1,
++    UPDATE_THREAD_CONTEXT(wmv2_update_thread_context),
++    .p.capabilities = AV_CODEC_CAP_DRAW_HORIZ_BAND | AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS,
+     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+ };
+--- a/libavcodec/wmv2dsp.c
++++ b/libavcodec/wmv2dsp.c
+@@ -146,7 +146,9 @@
+     c->idct      = NULL;
+     c->perm_type = FF_IDCT_PERM_NONE;
+ 
+-#if ARCH_MIPS
++#if ARCH_AARCH64
++    ff_wmv2dsp_init_aarch64(c);
++#elif ARCH_MIPS
+     ff_wmv2dsp_init_mips(c);
+ #endif
+     ff_init_scantable_permutation(c->idct_permutation,
+--- a/libavcodec/wmv2dsp.h
++++ b/libavcodec/wmv2dsp.h
+@@ -22,6 +22,7 @@
+ struct IDCTDSPContext;
+ 
+ void ff_wmv2dsp_init(struct IDCTDSPContext *c);
++void ff_wmv2dsp_init_aarch64(struct IDCTDSPContext *c);
+ void ff_wmv2dsp_init_mips(struct IDCTDSPContext *c);
+ 
+ #endif /* AVCODEC_WMV2DSP_H */
+--- a/libavutil/mem.c
++++ b/libavutil/mem.c
+@@ -62,7 +62,7 @@
+ 
+ #endif /* MALLOC_PREFIX */
+ 
+-#define ALIGN (HAVE_SIMD_ALIGN_64 ? 64 : (HAVE_SIMD_ALIGN_32 ? 32 : 16))
++#define ALIGN 64 /* a cache line: pictures that start inside one are slower to write */
+ 
+ #define FF_MEMORY_POISON 0x2a
+ 

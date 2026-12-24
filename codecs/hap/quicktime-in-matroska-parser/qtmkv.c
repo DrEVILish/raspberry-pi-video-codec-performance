@@ -12,6 +12,7 @@
  * a few kilobytes), and sets the caps qtdemux gives the same stream in a
  * MOV, so the decoder the MOV gets is plugged. Frames pass through as they
  * are. */
+#include <dlfcn.h>
 #include <gst/gst.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +25,7 @@ typedef struct {
   GstPad *sinkpad, *srcpad;
   guint64 track;                /* 0: unknown */
   gboolean have_caps;
+  gint stopping;                /* atomic: give up the HTTP request */
 } CutepiQtMkv;
 typedef struct { GstElementClass parent; } CutepiQtMkvClass;
 GType cutepi_qtmkv_get_type (void);
@@ -160,50 +162,156 @@ caps_for (const Track * t)
   return c;
 }
 
+/* Parse EBML Segment -> Tracks -> TrackEntry from an in-memory Matroska prefix. */
+GstCaps *
+cutepi_qtmkv_caps_from_mem (const guint8 * data, gsize len, guint64 track)
+{
+  if (!data || len < 4) return NULL;
+  GstCaps *caps = NULL;
+  guint64 pos = 0, end = len;
+  for (int steps = 0; steps < 64 && !caps; steps++) {
+    if (pos >= len || len - pos < 2) break;
+    guint64 id, sz;
+    int a = vint (data + pos, (gsize) (len - pos), TRUE, &id); if (!a) break;
+    int b = vint (data + pos + a, (gsize) (len - pos - a), FALSE, &sz); if (!b) break;
+    guint64 body = pos + a + b;
+    if (body > len) break;
+    if (id == ID_SEGMENT) {
+      pos = body;
+      end = (sz == UNKNOWN_SIZE || sz > len - body) ? len : body + sz;
+      continue;
+    }
+    if (id == ID_CLUSTER || sz == UNKNOWN_SIZE || body >= end) break;
+    if (id == ID_TRACKS && sz < 4 * 1024 * 1024) {
+      if (sz > len - body) break;
+      const guint8 *buf = data + body;
+      for (gsize o = 0; o < sz && !caps;) {
+        guint64 eid, esz;
+        int c = vint (buf + o, sz - o, TRUE, &eid); if (!c) break;
+        int e = vint (buf + o + c, sz - o - c, FALSE, &esz); if (!e) break;
+        o += c + e;
+        if (esz > sz - o) break;
+        if (eid == ID_TRACKENTRY) {
+          Track t;
+          parse_track (buf + o, esz, &t);
+          if (t.quicktime && (track == 0 || t.num == track)) caps = caps_for (&t);
+        }
+        o += esz;
+      }
+      break;
+    }
+    if (sz > end - body) break;
+    pos = body + sz;
+  }
+  return caps;
+}
+
 /* The caps for V_QUICKTIME track number track (0: the first such track) of
  * the Matroska file at path, or NULL. */
 GstCaps *
 cutepi_qtmkv_caps_from_file (const gchar * path, guint64 track)
 {
-  FILE *f = fopen (path, "rb");
-  if (!f) return NULL;
-  GstCaps *caps = NULL;
-  guint8 hdr[16];
-  guint64 pos = 0, end = G_MAXUINT64;
-  /* Top level: skip the EBML header, enter the Segment, walk its children
-   * up to Tracks (it comes before the clusters in practice). */
-  for (int steps = 0; steps < 64 && !caps; steps++) {
-    if (fseeko (f, (off_t) pos, SEEK_SET) || fread (hdr, 1, sizeof hdr, f) < 2) break;
-    guint64 id, sz;
-    int a = vint (hdr, sizeof hdr, TRUE, &id); if (!a) break;
-    int b = vint (hdr + a, sizeof hdr - a, FALSE, &sz); if (!b) break;
-    guint64 body = pos + a + b;
-    if (id == ID_SEGMENT) { pos = body; end = sz == UNKNOWN_SIZE ? G_MAXUINT64 : body + sz; continue; }
-    if (id == ID_CLUSTER || sz == UNKNOWN_SIZE || body >= end) break;
-    if (id == ID_TRACKS && sz < 4 * 1024 * 1024) {
-      guint8 *buf = g_malloc (sz);
-      if (fseeko (f, (off_t) body, SEEK_SET) == 0 && fread (buf, 1, sz, f) == sz) {
-        for (gsize o = 0; o < sz && !caps;) {
-          guint64 eid, esz;
-          int c = vint (buf + o, sz - o, TRUE, &eid); if (!c) break;
-          int e = vint (buf + o + c, sz - o - c, FALSE, &esz); if (!e) break;
-          o += c + e;
-          if (esz > sz - o) break;
-          if (eid == ID_TRACKENTRY) {
-            Track t;
-            parse_track (buf + o, esz, &t);
-            if (t.quicktime && (track == 0 || t.num == track)) caps = caps_for (&t);
-          }
-          o += esz;
-        }
-      }
-      g_free (buf);
-      break;
-    }
-    pos = body + sz;
-  }
-  fclose (f);
+  GMappedFile *m = g_mapped_file_new (path, FALSE, NULL);
+  if (!m) return NULL;
+  GstCaps *caps = cutepi_qtmkv_caps_from_mem ((const guint8 *) g_mapped_file_get_contents (m), g_mapped_file_get_length (m), track);
+  g_mapped_file_unref (m);
   return caps;
+}
+
+/* ---- HTTP(S) prefix fetch via dlopen("libcurl.so.4") ------------------------ */
+
+typedef struct {
+  GByteArray *ba;
+  gsize max_bytes;
+  gboolean capped;
+} CurlBuf;
+
+static size_t
+curl_write_cb (char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+  CurlBuf *cb = userdata;
+  if (size && nmemb > G_MAXSIZE / size) return 0;
+  gsize n = size * nmemb;
+  if (cb->ba->len >= cb->max_bytes) { cb->capped = TRUE; return 0; }
+  gsize take = MIN (n, cb->max_bytes - cb->ba->len);
+  g_byte_array_append (cb->ba, (const guint8 *) ptr, (guint) take);
+  if (take < n) { cb->capped = TRUE; return 0; }
+  return n;
+}
+
+static int
+curl_progress_cb (void *stopping, gint64 dt, gint64 dn, gint64 ut, gint64 un)
+{
+  return g_atomic_int_get ((gint *) stopping);
+}
+
+static GByteArray *
+fetch_http_prefix (const gchar * uri, gsize max_bytes, gint * stopping)
+{
+  static struct {
+    gsize once;
+    int loaded;
+    void *(*init) (void);
+    int (*setopt) (void *, int, ...);
+    int (*perform) (void *);
+    void (*cleanup) (void *);
+  } C;
+  if (g_once_init_enter (&C.once)) {
+    void *h = dlopen ("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
+    int ok = 0;
+    if (h) {
+      *(void **) &C.init = dlsym (h, "curl_easy_init");
+      *(void **) &C.setopt = dlsym (h, "curl_easy_setopt");
+      *(void **) &C.perform = dlsym (h, "curl_easy_perform");
+      *(void **) &C.cleanup = dlsym (h, "curl_easy_cleanup");
+      ok = C.init && C.setopt && C.perform && C.cleanup;
+    }
+    C.loaded = ok;
+    g_once_init_leave (&C.once, 1);
+  }
+  if (!C.loaded || !max_bytes) return NULL;
+  void *curl = C.init ();
+  if (!curl) return NULL;
+  CurlBuf cb = { g_byte_array_sized_new ((guint) MIN (max_bytes, 262144)), max_bytes, FALSE };
+  gchar *range = g_strdup_printf ("0-%" G_GSIZE_FORMAT, max_bytes - 1);
+  /* Stable libcurl numeric CURLOPT_* constants */
+  C.setopt (curl, 10002, uri);           /* CURLOPT_URL */
+  C.setopt (curl, 10007, range);         /* CURLOPT_RANGE */
+  C.setopt (curl, 20011, curl_write_cb); /* CURLOPT_WRITEFUNCTION */
+  C.setopt (curl, 10001, &cb);           /* CURLOPT_WRITEDATA */
+  C.setopt (curl, 20219, curl_progress_cb); /* CURLOPT_XFERINFOFUNCTION: also called while nothing arrives */
+  C.setopt (curl, 10057, stopping);      /* CURLOPT_XFERINFODATA */
+  C.setopt (curl, 43, 0L);               /* CURLOPT_NOPROGRESS */
+  C.setopt (curl, 13, 10L);              /* CURLOPT_TIMEOUT */
+  C.setopt (curl, 45, 1L);               /* CURLOPT_FAILONERROR */
+  C.setopt (curl, 52, 1L);               /* CURLOPT_FOLLOWLOCATION */
+  C.setopt (curl, 68, 5L);               /* CURLOPT_MAXREDIRS */
+  C.setopt (curl, 99, 1L);               /* CURLOPT_NOSIGNAL */
+  C.setopt (curl, 10318, "http,https");  /* CURLOPT_PROTOCOLS_STR */
+  int rc = C.perform (curl);
+  g_free (range);
+  C.cleanup (curl);
+  if ((rc != 0 && !cb.capped) || cb.ba->len == 0) {
+    g_byte_array_unref (cb.ba);
+    return NULL;
+  }
+  return cb.ba;
+}
+
+static GstCaps *
+caps_from_http (const gchar * uri, guint64 track, gint * stopping)
+{
+  static const gsize sizes[] = { 262144, 4 * 1024 * 1024 };
+  for (int i = 0; i < 2; i++) {
+    GByteArray *ba = fetch_http_prefix (uri, sizes[i], stopping);
+    if (!ba) return NULL;
+    GstCaps *caps = cutepi_qtmkv_caps_from_mem (ba->data, ba->len, track);
+    gsize got = ba->len;
+    g_byte_array_unref (ba);
+    if (caps || got < sizes[i])
+      return caps;
+  }
+  return NULL;
 }
 
 /* ---- the element ------------------------------------------------------------ */
@@ -216,14 +324,18 @@ qtmkv_set_caps (CutepiQtMkv * q)
   if (gst_pad_peer_query (q->sinkpad, uq)) gst_query_parse_uri (uq, &uri);
   gst_query_unref (uq);
   gchar *path = uri ? g_filename_from_uri (uri, NULL, NULL) : NULL;
-  GstCaps *caps = path ? cutepi_qtmkv_caps_from_file (path, q->track) : NULL;
+  GstCaps *caps = NULL;
+  if (path)
+    caps = cutepi_qtmkv_caps_from_file (path, q->track);
+  else if (uri && (g_str_has_prefix (uri, "http://") || g_str_has_prefix (uri, "https://")))
+    caps = caps_from_http (uri, q->track, &q->stopping);
   if (!caps) {
     GST_ELEMENT_ERROR (q, STREAM, CODEC_NOT_FOUND, ("QuickTime codec in Matroska not recognised"),
         ("uri %s, track %" G_GUINT64_FORMAT, uri ? uri : "(none)", q->track));
     g_free (uri); g_free (path);
     return FALSE;
   }
-  GST_INFO_OBJECT (q, "track %" G_GUINT64_FORMAT " of %s: %" GST_PTR_FORMAT, q->track, path, caps);
+  GST_INFO_OBJECT (q, "track %" G_GUINT64_FORMAT " of %s: %" GST_PTR_FORMAT, q->track, path ? path : uri, caps);
   g_free (uri); g_free (path);
   gboolean ok = gst_pad_push_event (q->srcpad, gst_event_new_caps (caps));
   gst_caps_unref (caps);
@@ -240,6 +352,7 @@ qtmkv_sink_event (GstPad * pad, GstObject * parent, GstEvent * ev)
       const gchar *sid = NULL;
       gst_event_parse_stream_start (ev, &sid);
       const gchar *slash = sid ? strrchr (sid, '/') : NULL;
+      q->have_caps = FALSE;     /* another file's track may follow (gapless playlists) */
       q->track = slash ? g_ascii_strtoull (slash + 1, NULL, 10) : 0;
       return gst_pad_event_default (pad, parent, ev);
     }
@@ -262,7 +375,9 @@ qtmkv_chain (GstPad * pad, GstObject * parent, GstBuffer * b)
 static GstStateChangeReturn
 qtmkv_change_state (GstElement * e, GstStateChange t)
 {
-  if (t == GST_STATE_CHANGE_READY_TO_PAUSED) ((CutepiQtMkv *) e)->have_caps = FALSE;
+  CutepiQtMkv *q = (CutepiQtMkv *) e;
+  if (t == GST_STATE_CHANGE_READY_TO_PAUSED) q->have_caps = FALSE;
+  g_atomic_int_set (&q->stopping, t == GST_STATE_CHANGE_PAUSED_TO_READY);
   return GST_ELEMENT_CLASS (cutepi_qtmkv_parent_class)->change_state (e, t);
 }
 

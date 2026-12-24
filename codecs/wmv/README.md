@@ -1,5 +1,13 @@
 # WMV / WMA / ASF on Raspberry Pi OS: play .wmv and .asf files without changing your other decoders
 
+**2160p on a Pi 4 (`cutepiwmv2dec`, `make tuned`, ARM 2.0 GHz, decode only into `fakevideosink sync=false`):**
+
+| Codec | Element | BBB before | BBB now | Ritual before | Ritual now |
+|---|---|---|---|---|---|
+| WMV 8 | `cutepiwmv2dec` | - | 71 | - | 62-63 |
+
+Reaches 2160p60 on both clips (decode only). Needs the tuned build of [`common/zero-copy-ffmpeg-decoder/`](../../common/zero-copy-ffmpeg-decoder/). Method and clip sources: [`PERFORMANCE-REPORT.md`](../../PERFORMANCE-REPORT.md).
+
 - **The decoders are there:** FFmpeg's WMV1/WMV2/WMV3(VC-1) and WMA decoders come with `gstreamer1.0-libav`.
 - **The container isn't:** GStreamer needs `asfdemux` to open `.wmv`/`.wma`/`.asf`, and that's in
   **`gstreamer1.0-plugins-ugly`**.

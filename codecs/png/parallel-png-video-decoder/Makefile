@@ -4,4 +4,5 @@ PLUGIN := libgstcutepipngvdec.so
 SRCS := pngvdec.c
 PKGS := gstreamer-1.0 gstreamer-video-1.0
 ELEMENT := cutepipngvdec
+DEFS := -I../../../common
 include ../../../tools/plugin.mk

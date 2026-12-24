@@ -8,18 +8,31 @@ MMX intrinsics and doesn't build for ARM. This folder has:
 | Folder | What |
 |---|---|
 | [`cineform-sdk-aarch64/`](cineform-sdk-aarch64/) | ★ the port: NEON stand-ins for the x86 intrinsics headers, a native Makefile, two decoder fixes, `build.sh` |
-| [`gstreamer-element/`](gstreamer-element/) | `cutepicfhddec`: a GStreamer decoder that runs several single-threaded SDK decoders on alternate frames |
+| [`gstreamer-element/`](gstreamer-element/) | `cutepicfhddec`: GStreamer decoder combining our fast 4:2:2 decoder (`cfhd_fast.h`), the ported SDK, and FFmpeg fallback |
 
-**Results** (1080p60 CineForm, 194 Mbit/s, to YUY2, Raspberry Pi 4):
+**2160p on a Pi 4 (`cutepicfhddec`, ARM 2.0 GHz, decode only into `fakevideosink sync=false`):**
+
+| Codec | Element | BBB before | BBB now | Ritual before | Ritual now |
+|---|---|---|---|---|---|
+| CineForm 4:2:2 | `cutepicfhddec` | 21 | 64 | 18 | 54 |
+
+**1080p on a Pi 4 (real footage encoded with GoPro's SDK, 4:2:2 10-bit, decode only):** BBB **213-216 fps**, Ritual
+**203-204 fps**.
+
+The 90 fps target is met at 1080p (over 200 fps), not at 2160p (54-64 fps). 2160p60 is reached on the easy clip only
+(BBB 64 fps; Ritual 54 fps). Method and clip sources: [`PERFORMANCE-REPORT.md`](../../PERFORMANCE-REPORT.md).
+
+**Earlier SDK-only results** (1080p60 CineForm, 194 Mbit/s, to YUY2, Raspberry Pi 4, before `cfhd_fast.h`):
 
 | Decoder | fps |
 |---|---|
 | FFmpeg `cfhd` (`avdec_cfhd`) | 19-23 |
 | CineForm SDK, one core | 48 |
 | CineForm SDK, its own 4 threads | 87 (but ±1 run-to-run differences, also on x86) |
-| `cutepicfhddec`, 2 / 3 / 4 decoders | **82 / 92 / 98** |
+| `cutepicfhddec` (SDK only), 2 / 3 / 4 decoders | **82 / 92 / 98** |
 
-**Correctness:** single-threaded output is **bit-identical** to the x86 SSE2 build for every frame compared.
+**Correctness:** single-threaded SDK output is **bit-identical** to the x86 SSE2 build for every frame compared.
+`cfhd_fast.h`'s 10-bit rows are bit-identical to FFmpeg's `cfhd.c`.
 
 ## The port (★ hardware: SSE2/MMX → NEON)
 
@@ -69,16 +82,23 @@ decodes a CineForm MOV to raw YUY2 and times it.
 
 ## The GStreamer element
 
-`cutepicfhddec` decodes `video/x-cineform`:
-- **Decoders:** it runs `n-workers` single-threaded SDK decoders (default 3) on alternate frames, each in its own
-  copy of the library (`dlmopen`), and puts the frames back in order.
-- **Why not the SDK's threads:** its threaded path differs by ±1 between runs and doesn't recover from a rejected
-  sample.
-- **Output:** YUY2, or BGRA for RGBA CineForm.
-- **FFmpeg fallback:** CineForm written by FFmpeg's encoder is partly rejected by the SDK. From the first rejected
-  sample, the element decodes the rest of the stream with FFmpeg's decoder (an internal pipeline), so no frame is
-  lost.
+`cutepicfhddec` decodes `video/x-cineform` with three decoders, tried in order:
+1. **Own fast 4:2:2 decoder (`cfhd_fast.h`):** progressive 10-bit 4:2:2 straight to `YUY2`, decoding each wavelet band
+   row by row in the CPU cache so only the finished picture is written to RAM.
+2. **GoPro's CineForm SDK:** handles the rest (RGB, RGBA, Bayer, interlaced, two-frame groups, colour metadata). Each
+   SDK copy runs single-threaded in its own link namespace (`dlmopen`) so globals are not shared. The SDK's own
+   multithreading is not used because it differs by ±1 between runs and does not recover from a rejected sample.
+3. **FFmpeg fallback (`avdec_cfhd`):** CineForm written by FFmpeg's encoder is partly rejected by the SDK. From the
+   first rejected sample, the element decodes the rest of the stream with FFmpeg's decoder (an internal pipeline), so
+   no frame is lost.
+
+- **Workers:** one worker per CPU core by default (`n-workers=0`, up to 12), taking frames from a shared work-stealing
+  queue and emitting them in order.
+- **SDK copy limit:** at most **4** copies of the SDK are loaded per process (loading more uses up glibc's static TLS
+  and GStreamer's `libav` plugin then cannot load). Workers without a copy use the fast 4:2:2 decoder only.
+- **Output:** `YUY2`, or `BGRA` for RGBA CineForm.
 - **Rank** `primary + 1`.
+- **Known issue:** the GoPro SDK itself crashed on about 1 in 6600 randomly damaged RGB samples.
 
 ```sh
 sudo apt install build-essential pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-libav
@@ -92,12 +112,6 @@ gst-launch-1.0 playbin uri=file:///path/to/cineform.mov
 with `CUTEPI_CFHD_LIB=/path/to/libcutepi-cfhd.so`. If the library is missing, the element doesn't register and
 `avdec_cfhd` is used.
 
-**Verified** on the test Pi with a fresh clone (2026-10-20):
-- `build.sh` builds the library from upstream plus this port.
-- The element decodes all 480 frames of a 1080p60 SDK-encoded CineForm 4:2:2 MOV.
-
 | Property | Default | |
 |---|---|---|
-| `n-workers` | 3 | single-threaded decoders on alternate frames (1-4) |
-
-A process has four SDK copies in all (each keeps its own global state). An element takes up to `n-workers` of the free ones when it starts: a second element running at the same time gets what is left, and one that finds none fails to start with an error.
+| `n-workers` | 0 | worker decoders (`0` = one per CPU core, up to 12) |

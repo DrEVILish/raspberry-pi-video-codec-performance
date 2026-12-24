@@ -203,6 +203,9 @@ Two 1080p60 streams on screen, measured:
 **Display:**
 - Put every plane in **one atomic commit per refresh**. Two `kmssink`s on one CRTC starve each other: 59.3 + 0.7 fps
   with test patterns.
-- An HEVC hardware frame can't go on a vc4 plane as decoded. The decoder writes Y and UV with different column
-  heights, and DRM describes only one per framebuffer. A working route points the plane at the decoder's Y and
-  GPU-copies only the UV.
+- An HEVC hardware frame can't go on a vc4 plane as decoded by default. The decoder's default `Nc12` format uses
+  separate Y and UV buffers with different column heights, which one DRM framebuffer can't describe. Its `NC12`/`NC30`
+  formats keep both in one column. By the kernel source those fit a vc4 plane: modifier
+  `DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(bytesperline)`, pitches = width rounded up to 128, UV offset = 128 x
+  aligned height (8-bit). Not tested on screen yet. A route that is known to work points the plane at the decoder's Y
+  and GPU-copies only the UV.

@@ -1,9 +1,22 @@
-# Motion JPEG (MJPEG) decoding on several cores: cutepimjpegdec for GStreamer, 2.5× faster on a Raspberry Pi 4
+# Motion JPEG (MJPEG) decoding on several cores: cutepimjpegdec for GStreamer
 
 Every Motion JPEG frame is a complete JPEG, but GStreamer's `jpegdec` (libjpeg-turbo) decodes one frame at a time.
-`cutepimjpegdec` hands each frame to whichever of several `jpegdec` instances is free (default 3, up to 4, two frames
-each in flight), each in a small internal pipeline, and puts the results back in order. The decoded buffers go downstream as they are, with no copy.
-The output is **byte-identical** to `jpegdec`.
+`cutepimjpegdec` hands frames through a work-stealing queue to `n-workers` threads (default: one per CPU core, up to
+32) and finishes them in order. Standard 4:2:0 (`I420`), 4:2:2 (`Y42B`), 4:4:4 (`Y444`), and grayscale (`GRAY8`)
+frames decode directly with `libturbojpeg.so.0` (`dlopen` at run time) into pooled buffers with `GstVideoMeta`.
+Unusual JPEGs, two-field interlaced frames (Avid/AVI1, decoded whole), or setups without `libturbojpeg.so.0` fall back
+to a per-worker `jpegdec` called directly, so a damaged frame costs nothing extra. Output is **byte-identical** to
+`jpegdec`.
+
+**2160p on a Pi 4 (`cutepimjpegdec`, ARM 2.0 GHz, decode only into `fakevideosink sync=false`):**
+
+| Codec | Element | BBB before | BBB now | Ritual before | Ritual now |
+|---|---|---|---|---|---|
+| Motion JPEG | `cutepimjpegdec` | - | 98-101 | - | 96-98 |
+
+Reaches 2160p60 on both clips (decode only). Method and clip sources: [`PERFORMANCE-REPORT.md`](../../PERFORMANCE-REPORT.md).
+
+**Earlier 1080p measurements (Pi 4, flat out, before the direct `libturbojpeg` path):**
 
 | 1080p, Raspberry Pi 4 (flat out) | `jpegdec` | `cutepimjpegdec` |
 |---|---|---|
@@ -11,13 +24,16 @@ The output is **byte-identical** to `jpegdec`.
 | 4:2:2, high quality | 92 fps (10.3 ms) | **241 fps** |
 
 - **Cameras and capture cards:** USB webcams and HDMI capture sticks deliver MJPEG. At 1080p60 a single `jpegdec`
-  sits close to its limit, so a second stream can't play.
+  sits close to its limit, so a second stream can't play. `cutepimjpegdec` also reports latency for live sources.
 - **Moving pictures only:** the sink caps need a non-zero framerate, so JPEG stills keep `jpegdec`.
+- **Safety limit:** refuses pictures over 32 megapixels.
 - **Rank** `primary + 1`: `decodebin`/`playbin` pick it automatically.
 
 | Property | Default | |
 |---|---|---|
-| `n-workers` | 3 | `jpegdec` instances decoding in parallel (1-4). 3 leaves a core for the rest of the pipeline |
+| `n-workers` | 0 | parallel decode workers (`0`: auto, one per CPU, up to 32) |
+| `max-in-flight` | 0 | maximum queued frames (`0`: `2 * workers`, up to 128; set `1` for lowest latency) |
+| `accurate-idct` | false | use accurate ISLOW IDCT instead of IFAST matching `jpegdec` |
 
 **Hardware note:** the Pi 4's hardware JPEG decoder (`v4l2jpegdec`, `/dev/video10` via the firmware) is unreliable
 here: buffer-pool activation fails or stalls silently, so streams intermittently never preroll. Rank it out with

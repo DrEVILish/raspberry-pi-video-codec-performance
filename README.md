@@ -1,26 +1,85 @@
 # Raspberry Pi 4 Video Codec Performance
 
-**Standalone GStreamer plugins, firmware settings, and reproducible benchmarks that dramatically speed up video and animated-image decoding on a Raspberry Pi 4 (4 GB).**
+**Standalone GStreamer plugins, firmware settings, and reproducible benchmarks that speed up video and animated-image decoding on a Raspberry Pi 4 (4 GB).**
 
 Out of the box on Raspberry Pi OS, many video and animated-image formats decode too slowly for smooth playback, show only their first frame, or fail to open at all. This repository addresses that with:
 
-- **Nine standalone GStreamer plugins** that either auto-plug into `playbin`/`decodebin` without changing your player, or slot explicitly into custom pipelines.
+- **Twelve standalone GStreamer plugins (21 elements)** that either auto-plug into `playbin`/`decodebin` without changing your player, or slot explicitly into custom pipelines.
 - **Pi 4 firmware and GStreamer settings**, including a clock-floor fix that raises stock-clock hardware H.264 decode from **54 to 90 fps**.
-- **Measured benchmarks and bit-exact/PSNR picture-quality checks**, plus the optimisations we tested that did not pay off.
+- **Measured benchmarks and bit-exact/PSNR picture-quality checks**, plus the optimisations we tested that did not pay off and an x86-64 ceiling analysis in [`PERFORMANCE-REPORT.md`](PERFORMANCE-REPORT.md).
 
 Built for [CuTePi](https://github.com/DrEVILish/CuTePi), a cue-based media player for the Pi 4, and packaged as standalone code any GStreamer application can use.
 
-**Contents:** [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Plugins](#plugins-and-elements) · [Hardware settings](#pi-4-hardware-settings) · [Picture quality](#picture-quality) · [Methodology & history](#methodology-and-benchmark-history) · [What to optimise next](#what-to-optimise-next) · [Repository layout](#repository-layout) · [FAQ](#faq) · [Contributing](#contributing) · [Licence](#licence)
+**Contents:** [Benchmarks](#benchmarks) · [Performance report](PERFORMANCE-REPORT.md) · [Quickstart](#quickstart) · [Plugins](#plugins-and-elements) · [Hardware settings](#pi-4-hardware-settings) · [Picture quality](#picture-quality) · [Methodology & history](#methodology-and-benchmark-history) · [What to optimise next](#what-to-optimise-next) · [Repository layout](#repository-layout) · [FAQ](#faq) · [Contributing](#contributing) · [Licence](#licence)
 
 ---
 
 ## Benchmarks
 
-Numbers are flat-out decode throughput in frames per second (fps) into `fakesink sync=false`. Smooth playback requires a decode rate comfortably above the clip's frame rate (typically 25, 30, or 60 fps). **Stock** is standard Raspberry Pi OS with GStreamer's default decoders; **With this repo** adds the plugins and settings here.
+Numbers are flat-out decode throughput in frames per second (fps), into `fakesink sync=false` unless noted. Smooth playback requires a decode rate comfortably above the clip's frame rate (typically 25, 30, or 60 fps). **Stock** is standard Raspberry Pi OS with GStreamer's default decoders; **With this repo** adds the plugins and settings here.
 
-Unless noted, every row was measured on 12 November 2026 on the same Pi 4 (median of 3 alternating runs, one clip at a time, with a picture active on the display to reflect realistic memory bandwidth). See [Test system and method](#test-system-and-method).
+Unless noted, every 1080p row was measured on 12 November 2026 on the same Pi 4 (median of 3 alternating runs, one clip at a time, with a picture active on the display to reflect realistic memory bandwidth). See [Test system and method](#test-system-and-method).
 
-### Formats sped up or made playable
+### 2160p60 on a Raspberry Pi 4
+
+Measured 24 December 2026 on a Raspberry Pi 4 (4 GB), ARM at 2.0 GHz (overclocked), CuTePi player service running idle. Each GStreamer element feeds `fakevideosink sync=false`, 3840x2160, file in RAM, steady fps, two runs each (range shown).
+
+- **BBB:** Big Buck Bunny 2160p60 (animation, easy), encoded by us from the real footage.
+- **Ritual:** Netflix RitualDance 2160p60 (live action, noisy, hard), encoded by us from the real footage.
+- **Third-party clip, now:** clips as published.
+- **Before:** this repo's plugins before this round of work (where measured with the same clip). `-` = not measured.
+
+| Codec | Element | BBB before | BBB now | Ritual before | Ritual now | Third-party clip, now |
+|---|---|---|---|---|---|---|
+| HEVC (hardware) | `v4l2slh265dec` | - | - | - | - | jellyfish 40 Mbit/s 105, elecard TSU 97 |
+| Motion JPEG | `cutepimjpegdec` | - | 98-101 | - | 96-98 | |
+| Theora | `cutepitheoradec` | - | 76-78 | - | 44 | |
+| WMV 8 | `cutepiwmv2dec` | - | 71 | - | 62-63 | |
+| MPEG-4 ASP | `cutepimpeg4dec` | - | 65-68 | - | 53-54 | |
+| MPEG-2 | `cutepimpeg2dec` | - | 66-67 | - | 56-57 | |
+| Hap | `cutepihapdec` | 62 | 64-66 | - | 62-63 | |
+| CineForm 4:2:2 | `cutepicfhddec` | 21 | 64 | 18 | 54 | |
+| GIF | `cutepianimdec` | - | 63-64 | - | 20 | |
+| VP8 | `cutepivp8dec` | - | 60 | - | 62-63 | |
+| DNxHR HQ | `cutepidnxhddec` | 48-50 | 49-50 | 32 | 37-38 | |
+| Hap Q | `cutepihapdec` | 41 | 45-47 | - | 43-45 | |
+| AV1 8-bit | `cutepidav1ddec` | 42 | 44 | 24 | 25 | elecard CityHall 18.2 -> 19.2 |
+| QuickTime Animation | `cutepiqtrledec` | 34 | 40-41 | - | 13 (22 MB a frame: 60 fps would need 1.3 GB/s) | |
+| ProRes 422 | `cutepiproresdec` | 31 | 38-39 | 27 | 36 | |
+| VP9 | `cutepivp9dec` | - | 38 | - | 27 | elecard Ushaika 30 |
+| H.264 (software, 4K) | `cutepih264dec` (new) | - | - | - | - | jellyfish 40 Mbit/s 29.5 -> 37, elecard TheaterSquare 21.8 -> 26 (before = `avdec_h264`) |
+| ProRes 422 HQ | `cutepiproresdec` | 25 | 33 | 20 | 31 | |
+| AVIF (synthetic clip) | `cutepianimdec` | - | 30 | - | - | |
+| AV1 10-bit | `cutepidav1ddec` | - | 26 | 15.7 | 16.5 | jellyfish 40 Mbit/s 9.0 -> 15.6 |
+| PNG video | `cutepipngvdec` | 20 | 26 | - | 22 | |
+| ProRes 4444 | `cutepiproresdec` | 15 | 21 | 12 | 18 | |
+| APNG | `cutepianimdec` | (did not open when named `.png`) | 17 | - | 18 | |
+| WebP animated | `cutepianimdec` | 13.7 | 16.4 | 10.6 | 10.6 | |
+| FFV1 | `cutepiffv1dec` | - | 15 | - | 8.4 | |
+| JPEG XL | `cutepianimdec` | 3.4 | 3.5 | - | 3.4 | |
+
+The FFmpeg-based elements (`cutepitheoradec`, `cutepiwmv2dec`, `cutepimpeg4dec`, `cutepimpeg2dec`, `cutepivp8dec`, `cutepidnxhddec`, `cutepiproresdec`, `cutepivp9dec`, `cutepih264dec`, `cutepiffv1dec`) were tested with `make tuned` in [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/).
+
+**CineForm 1080p (real footage, encoded with GoPro's SDK, 4:2:2 10-bit):** BBB 213-216 fps, Ritual 203-204 fps (decode only).
+
+#### Against the targets
+
+- **2160p60 on both clips:** HEVC (hardware), Motion JPEG, WMV 8, VP8, Hap. On the easy clip only: Theora, MPEG-4 ASP, MPEG-2, CineForm, GIF. That is 5 (10 on easy footage) of 22 codec families; the goal of 75% (17) is **not met**.
+- **CineForm 90 fps:** met at 1080p (over 200 fps), **not met** at 2160p (54-64 fps).
+- **AV1 45 fps at 2160p:** only about reached on the easy 8-bit clip (44 fps), **not met** on Ritual (25 fps) or 10-bit (16.5-26 fps). Time is in dav1d's own decoding.
+- **JPEG XL 20×:** **not reached** and no route found. All the time is inside libjxl (one 4K picture takes about 0.3 s on four cores); one decoder per picture gave 5-15% on some files and was 2.4× slower on others.
+- **H.264 2160p60 is impossible:** it needs 1.94 million macroblocks/s, and the hardware does about 0.8 million and takes at most 1920 pixels in either direction.
+
+**Known limits:**
+- Clips are 2 s or less for the big formats; no 1-hour soak test was run.
+- All timings are decode only, not on screen.
+- The Pi is overclocked (ARM 2.0 GHz); at the stock 1.5/1.8 GHz expect lower rates.
+- Not run: the kernel patches, direct HEVC on a display plane.
+- Clip sources, details of what was tried and dropped, and the x86-64 ceiling analysis are in [`PERFORMANCE-REPORT.md`](PERFORMANCE-REPORT.md).
+
+### 1080p: formats sped up or made playable (12 November 2026, synthetic clips)
+
+*These earlier 1080p measurements used the CuTePi synthetic `testsrc2` clips at 650 MHz/2.0 GHz unless noted. For the newer 1080p real-footage CineForm decode numbers, see above (203-216 fps).*
 
 | Format | Test clip | Stock | With this repo | Result |
 |---|---|---|---|---|
@@ -30,8 +89,7 @@ Unless noted, every row was measured on 12 November 2026 on the same Pi 4 (media
 | Animated GIF (with alpha) | 1080p | 62.3 fps | **134 fps** | 2.1× faster |
 | **AV1** | 1080p30, MKV | 33.3 fps | **108 fps** | **3.2× faster** |
 | **VP8** | 720p30, WebM | 240 fps | **466 fps** | 1.9× faster (rank setting) |
-| **GoPro CineForm** 4:2:2 | 1080p25, MOV | 21.1 fps | **81.4 fps** | **3.9× faster** |
-| GoPro CineForm 4:2:2 | 4K (2160p25) | 1.4 fps | **23.0 fps** | 16× faster |
+| **GoPro CineForm** 4:2:2 | 1080p25, MOV | 21.1 fps | **81.4 fps** | **3.9× faster** (before `cfhd_fast.h`) |
 | GoPro CineForm RGB / RGBA 12-bit | 1080p25 | 11.5 / 8.5 fps | **50.5 / 41.5 fps** (alpha kept) | 4.4× / 4.9× faster |
 | **APNG** (animated PNG) | 1080p | first frame only | **149 fps** (93 with alpha) | now plays |
 | **Animated WebP** | 1080p | fails to play | **55.7 fps** (69.7 with alpha) | now plays |
@@ -44,9 +102,11 @@ Unless noted, every row was measured on 12 November 2026 on the same Pi 4 (media
 
 *The 1080i deinterlacing and H.264 hardware decode rows come from earlier measurements on the same Pi because repeating them requires rebooting with different firmware settings (details in [`common/`](common/) and [`hardware/`](hardware/)).*
 
+*For separate x86-64 PC (i9-12900H, 16 threads) measurements of the newer plugins (`cutepihapdec`, `cutepiqtrledec`, `cutepitheoradec`), updated multi-core paths, and the bandwidth-ceiling analysis ("is there a 10× improvement in every codec?"), see [`PERFORMANCE-REPORT.md`](PERFORMANCE-REPORT.md).*
+
 ### Why the gains are so large
 
-- **Frame parallelism:** Intra-only video and animated images (MJPEG, PNG video, CineForm, GIF, APNG, WebP) normally decode one frame at a time on one core. The plugins decode multiple frames in parallel and emit them in order.
+- **Frame parallelism:** Intra-only video and animated images (MJPEG, PNG video, CineForm, HAP, GIF, APNG, WebP) normally decode one frame at a time on one core. The plugins decode multiple frames in parallel and emit them in order (and the [FFmpeg elements](common/zero-copy-ffmpeg-decoder/) decode frames in parallel for the older video codecs).
 - **Faster existing decoders:** AV1 switches from libaom (`av1dec`) to `libdav1d`; VP8 switches from `vp8dec` (libvpx) to `avdec_vp8` (FFmpeg) via a single rank override.
 - **x86 SIMD ported to ARM NEON:** GoPro's CineForm SDK only targeted x86; this repo ports its SSE2/MMX paths to AArch64 NEON.
 - **Missing GStreamer formats:** Adds animated WebP, APNG, AVIF sequences, JPEG XL animations, and Matroska `V_QUICKTIME` parsing for HAP, DNxHR, and QuickTime Animation.
@@ -92,7 +152,7 @@ sudo apt install build-essential pkg-config git ffmpeg \
 git clone https://github.com/DrEVILish/raspberry-pi-video-codec-performance.git
 cd raspberry-pi-video-codec-performance
 
-# 3. Build and smoke-test the 8 standalone plugins (~1 minute on a Pi 4; installs nothing)
+# 3. Build and smoke-test the standalone plugins (all except cutepicfhddec; installs nothing)
 tools/smoke-test.sh
 
 # 4. Install the plugins you want — for your user only (no sudo):
@@ -106,10 +166,11 @@ gst-inspect-1.0 cutepimjpegdec
 
 ### Usage notes
 
-- **Smoke test coverage:** [`tools/smoke-test.sh`](tools/smoke-test.sh) builds every plugin except `cutepicfhddec`, generates small test clips with `ffmpeg`, checks frame counts and auto-plugging, verifies byte-for-byte GIF pixel equality against FFmpeg, and confirms a malformed `65535×65535` GIF is rejected cleanly without crashing (12/12 passing on a Pi 4).
-- **Automatic vs. explicit pipelines:** The five decoders register at `primary + 1` (257) and `cutepiqtmkvparse` at `primary` (256), so `playbin` and `decodebin` select them automatically. The three `common/` elements register at `none` (0) and are placed explicitly in pipelines.
+- **Smoke test coverage:** [`tools/smoke-test.sh`](tools/smoke-test.sh) builds 10 plugins by default plus [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/) when `libavcodec-dev` and `libavutil-dev` (or a `make tuned` build) are present (`cutepicfhddec` is built separately). It generates small test clips with `ffmpeg`, checks frame counts, auto-plugging, stop-and-play-again ([`tools/restart-test.c`](tools/restart-test.c)), HTTP streaming, damaged-file rejection, and byte-for-byte pixel equality against reference decoders. Latest runs: **92 of 92 pass** on the PC (with system FFmpeg and again with `make tuned`); on the Pi **94 of 95 passed** (the one failure compared 10-bit DNxHR against Raspberry Pi OS's own FFmpeg, whose rounding differs from every other FFmpeg build while ours matches FFmpeg's reference C code; the test now skips it there). [`tools/ffmpeg-neon-test.c`](tools/ffmpeg-neon-test.c) also checks the tuned FFmpeg NEON code against FFmpeg's C on 1 million random blocks per function on the Pi.
+- **Automatic vs. explicit pipelines:** The decoders register at `primary + 1` (257) and `cutepiqtmkvparse` at `primary` (256), so `playbin` and `decodebin` select them automatically. The three `common/` utility elements register at `none` (0) and are placed explicitly in pipelines.
 - **Test without installing:** `GST_PLUGIN_PATH=$PWD/codecs/mjpeg/parallel-mjpeg-decoder gst-launch-1.0 ...`
 - **Disable without uninstalling:** `GST_PLUGIN_FEATURE_RANK=cutepimjpegdec:0`
+- **FFmpeg elements (VP8, VP9, MPEG-2, MPEG-4, H.264 >1080p / 10-bit / 4:2:2 / 4:4:4, WMV 8, Theora, DNxHR, ProRes, FFV1):** install `libavcodec-dev libavutil-dev`, then `make` in [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/). On a Pi 4 use `make tuned`, which builds a faster private FFmpeg in about 4 minutes.
 - **CineForm:** Build and install the AArch64-ported SDK first with [`codecs/cineform/cineform-sdk-aarch64/build.sh`](codecs/cineform/cineform-sdk-aarch64/build.sh), then build [`codecs/cineform/gstreamer-element/`](codecs/cineform/gstreamer-element/). See [`codecs/cineform/`](codecs/cineform/).
 - **Motion JPEG and `v4l2jpegdec`:** Stock Raspberry Pi OS registers the hardware JPEG decoder `v4l2jpegdec` at the same rank (`primary + 1`). In our tests it decoded at 57 fps and never signalled EOS. With `cutepimjpegdec` installed ours was chosen; to guarantee it, set `GST_PLUGIN_FEATURE_RANK=v4l2jpegdec:0`.
 - **Firmware clock settings** are separate and require a reboot — see [`hardware/firmware-clocks/`](hardware/firmware-clocks/).
@@ -118,26 +179,29 @@ gst-inspect-1.0 cutepimjpegdec
 
 ## Plugins and elements
 
-Nine standalone GStreamer plugins live in this repository (six under [`codecs/`](codecs/), three shared utilities under [`common/`](common/)). Element names retain the `cutepi` prefix from CuTePi so pipelines stay identical across both projects.
+Twelve standalone GStreamer plugins providing **21 GStreamer elements** live in this repository (eight plugins under [`codecs/`](codecs/) and four under [`common/`](common/), where [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/) provides ten decoder elements). Element names retain the `cutepi` prefix from CuTePi so pipelines stay identical across both projects.
 
 | Element | What it does | Rank / use | Folder |
 |---|---|---|---|
-| `cutepimjpegdec` | Frame-parallel Motion JPEG decoder (1–4 `jpegdec` workers, default 3; moving video only; restarts a worker's pipeline after a 1 s drop timeout so stale frames cannot misalign) | `primary + 1` (auto) | [`codecs/mjpeg/parallel-mjpeg-decoder/`](codecs/mjpeg/parallel-mjpeg-decoder/) ([notes](codecs/mjpeg/)) |
-| `cutepipngvdec` | Frame-parallel PNG video decoder for MOV/MKV via `libpng16` (1–4 workers, default 4; straight-alpha RGBA; 32 MP frame limit; moving video only) | `primary + 1` (auto) | [`codecs/png/parallel-png-video-decoder/`](codecs/png/parallel-png-video-decoder/) ([notes](codecs/png/)) |
-| `cutepianimdec` | Animated GIF, APNG, WebP, AVIF (still and `avis` sequence), and JPEG XL decoder with straight-alpha RGBA; registers APNG/AVIF/JXL type finders; 32 MP / 512 MB safety limits | `primary + 1` (auto) | [`codecs/animated-images/frame-parallel-animated-decoder/`](codecs/animated-images/frame-parallel-animated-decoder/) ([notes](codecs/animated-images/)) |
-| `cutepidav1ddec` | AV1 decoder wrapping system `libdav1d` (`max-frame-delay=4`, zero-copy output with `GstVideoMeta`, 8/10-bit) | `primary + 1` (auto) | [`codecs/av1/dav1d-decoder/`](codecs/av1/dav1d-decoder/) ([notes](codecs/av1/)) |
-| `cutepicfhddec` | GoPro CineForm decoder using the AArch64-ported CineForm SDK (1–4 workers, default 3; per-element `dlmopen` isolation from a 4-copy process pool; YUY2/BGRA; FFmpeg fallback on rejected samples) | `primary + 1` (auto) | [`codecs/cineform/gstreamer-element/`](codecs/cineform/gstreamer-element/) ([SDK port & notes](codecs/cineform/)) |
-| `cutepiqtmkvparse` | Matroska `V_QUICKTIME` track parser enabling HAP / HAP Alpha, DNxHR / DNxHD, and QuickTime Animation in MKV (`file://` URIs) | `primary` (auto) | [`codecs/hap/quicktime-in-matroska-parser/`](codecs/hap/quicktime-in-matroska-parser/) ([notes](codecs/hap/)) |
-| `cutepibob` | NEON line-interpolated bob deinterlacer (1080i → 50p/60p, single cached read pass, follows stream field order automatically unless `tff` is set, optional CMA DMABuf output for I420) | `none` (explicit) | [`common/bob-deinterlacer-neon/`](common/bob-deinterlacer-neon/) |
-| `cutepiyuvpack` | NEON 10-bit (`I420_10LE`, `I422_10LE`) and 8-bit 4:2:2 (`Y42B`) to 8-bit `I420` packer; passes other formats through untouched | `none` (explicit) | [`common/yuv-pack-neon/`](common/yuv-pack-neon/) |
-| `cutepisysdmabuf` | Copies software-decoded `I420`/`NV12` into `/dev/dma_heap/system` for zero-copy V3D GPU import (`glupload`) without CMA or the ISP | `none` (explicit) | [`common/system-dmabuf-upload/`](common/system-dmabuf-upload/) |
+| `cutepimjpegdec` | Frame-parallel Motion JPEG decoder (`n-workers=0` auto, up to 32; direct `libturbojpeg.so.0` decode into pooled buffers with direct `jpegdec` fallback so damaged frames cost nothing extra; two-field frames decoded whole; 32 MP limit; moving video only) | `primary + 1` (auto) | [`codecs/mjpeg/parallel-mjpeg-decoder/`](codecs/mjpeg/parallel-mjpeg-decoder/) ([notes](codecs/mjpeg/)) |
+| `cutepipngvdec` | Frame-parallel PNG video decoder for MOV/MKV (`n-workers=0` auto, up to 32; own streaming decompressor and two-row SIMD unfilter in [`common/fast_png.h`](common/fast_png.h), `libpng16` for anything unusual; straight-alpha RGBA; 32 MP limit; moving video only) | `primary + 1` (auto) | [`codecs/png/parallel-png-video-decoder/`](codecs/png/parallel-png-video-decoder/) ([notes](codecs/png/)) |
+| `cutepianimdec` | Progressive streaming animated GIF, APNG, WebP, AVIF (still and `avis` sequence), and JPEG XL decoder (up to 16 workers; straight-alpha RGBA, or zero-copy `I420` for opaque 8-bit AVIF sequences; `fast_png.h` for APNG; recognises APNG named `.png`; only changed parts redone on kept buffers for GIF/WebP/APNG; premultiplied alpha and fast stop/seek for AVIF/JXL; BT.601 default for AVIF; 32 MP / 512 MB safety limits) | `primary + 1` (auto) | [`codecs/animated-images/frame-parallel-animated-decoder/`](codecs/animated-images/frame-parallel-animated-decoder/) ([notes](codecs/animated-images/)) |
+| `cutepidav1ddec` | AV1 decoder wrapping system `libdav1d` (`max-frame-delay` 4–16 by CPU count, pooled aligned `GstAllocator`, zero-copy input via `dav1d_data_wrap`, zero-copy output with `GstVideoMeta`, no drain between frames, reports latency, 32 MP limit, 8/10/12-bit) | `primary + 1` (auto) | [`codecs/av1/dav1d-decoder/`](codecs/av1/dav1d-decoder/) ([notes](codecs/av1/)) |
+| `cutepicfhddec` | GoPro CineForm decoder: own fast 4:2:2 decoder (`cfhd_fast.h`) tried first, GoPro's AArch64-ported SDK for the rest, FFmpeg for what the SDK rejects; one worker per core (`n-workers=0`, up to 12); at most 4 SDK copies per process (workers without a copy use the fast decoder only); YUY2/BGRA | `primary + 1` (auto) | [`codecs/cineform/gstreamer-element/`](codecs/cineform/gstreamer-element/) ([SDK port & notes](codecs/cineform/)) |
+| `cutepiqtmkvparse` | Matroska `V_QUICKTIME` track parser enabling HAP / HAP Alpha / HAP Q, DNxHR / DNxHD, and QuickTime Animation in MKV (`file://`, plus `http://`/`https://` via `libcurl.so.4` Range reads) | `primary` (auto) | [`codecs/hap/quicktime-in-matroska-parser/`](codecs/hap/quicktime-in-matroska-parser/) ([notes](codecs/hap/)) |
+| `cutepihapdec` | Frame-parallel SIMD HAP (`Hap1`), HAP Alpha (`Hap5`), and HAP Q (`HapY`) decoder (`n-workers=0` auto, up to 32; texture rows converted while decompressed, vector palettes for Hap Q; SSSE3/NEON DXT kernels bit-identical to `avdec_hap`) | `primary + 1` (auto) | [`codecs/hap/parallel-hap-decoder/`](codecs/hap/parallel-hap-decoder/) ([notes](codecs/hap/)) |
+| `cutepiqtrledec` | Copy-on-write, SIMD-accelerated QuickTime Animation (`qtrle`) decoder for 24-bit RGB and 32-bit ARGB; mutates unchanged regions in place and negotiates `ARGB`, `RGBA`, or `BGRA` directly (AVX2/SSSE3/NEON) | `primary + 1` (auto) | [`codecs/qtrle/fast-qtrle-decoder/`](codecs/qtrle/fast-qtrle-decoder/) ([notes](codecs/qtrle/)) |
+| `cutepivp8dec`, `cutepivp9dec`, `cutepimpeg2dec`, `cutepimpeg4dec`, `cutepih264dec`, `cutepiwmv2dec`, `cutepitheoradec`, `cutepidnxhddec`, `cutepiproresdec`, `cutepiffv1dec` | Ten FFmpeg decoders on all cores, writing straight into GStreamer's buffers (no extra copy); `cutepih264dec` accepts only what Pi 4 hardware cannot (>1920 px, High 10, 4:2:2, 4:4:4) so 1080p stays in hardware; `make tuned` adds a faster private FFmpeg; 32 MP limit | `primary + 1` (auto) | [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/) |
+| `cutepibob` | NEON/AVX2/SSE2 multi-band (up to 4 threads) line-interpolated bob deinterlacer (1080i → 50p/60p, single cached read pass, follows field order from caps or pictures unless `tff` is set, handles odd-width YUY2, optional CMA DMABuf output for `I420`) | `none` (explicit) | [`common/bob-deinterlacer-neon/`](common/bob-deinterlacer-neon/) |
+| `cutepiyuvpack` | NEON/AVX2/SSSE3/SSE2 multi-band (up to 4 threads) converter: `I420_10LE`, `I422_10LE`, `Y42B`, `Y444_10LE`, `Y444_12LE` to `I420`; `ARGB`, `BGRA`, `ABGR`, `A420`, `A444_10LE`, `A444_12LE` to `RGBA` (interlaced 4:2:2/4:4:4/A420 keeps field colours separate); passes other formats through untouched | `none` (explicit) | [`common/yuv-pack-neon/`](common/yuv-pack-neon/) |
+| `cutepisysdmabuf` | Copies software-decoded `I420`/`NV12` into `/dev/dma_heap/system` for zero-copy V3D GPU import (`glupload`) without CMA or the ISP; always registers and reports an error on start without access to `/dev/dma_heap/system` | `none` (explicit) | [`common/system-dmabuf-upload/`](common/system-dmabuf-upload/) |
 
 ### Build and runtime architecture
 
-- **Single-file plugins:** Each plugin is one C file plus a short `Makefile` sharing rules from [`tools/plugin.mk`](tools/plugin.mk) (`make`, `make check`, `make install`, `sudo make install-system`, `make uninstall`).
-- **No codec `-dev` packages required:** `cutepidav1ddec`, `cutepipngvdec`, and `cutepianimdec` load shared libraries at run time via `dlopen` using Debian trixie / Raspberry Pi OS sonames (`libdav1d.so.7`, `libpng16.so.16`, `libwebp.so.7`, `libwebpdemux.so.2`, `libavif.so.16`, `libjxl.so.0.11`, `libjxl_threads.so.0.11`). Headers for dav1d, libwebp, libavif, and libjxl are vendored; libpng's simplified API types are declared inline. A missing library disables only the format that needs it.
-- **Portable C + NEON:** NEON paths run on AArch64 (and ARMv7 with NEON for `cutepiyuvpack`); every plugin also includes a portable C fallback and builds cleanly on x86-64.
-- **Hardened against malformed input:** `cutepianimdec` and `cutepipngvdec` enforce 32-megapixel frame limits (plus a 512 MB file limit and strict ISOBMFF box/offset bounds checks in the AVIF parser) so damaged files error out instead of crashing or exhausting RAM.
+- **Single-file plugins:** Each plugin is one C file plus a short `Makefile` sharing rules from [`tools/plugin.mk`](tools/plugin.mk) (`make`, `make check`, `make install`, `sudo make install-system`, `make uninstall`), with `cutepipngvdec` and `cutepianimdec` also sharing [`common/fast_png.h`](common/fast_png.h) and [`common/stream_inflate.h`](common/stream_inflate.h).
+- **Minimal codec `-dev` dependencies:** `cutepidav1ddec`, `cutepipngvdec`, `cutepianimdec`, `cutepimjpegdec`, and `cutepiqtmkvparse` load shared libraries at run time via `dlopen` using Debian trixie / Raspberry Pi OS sonames (`libdav1d.so.7`, `libpng16.so.16`, `libwebp.so.7`, `libwebpdemux.so.2`, `libavif.so.16`, `libjxl.so.0.11`, `libjxl_threads.so.0.11`, plus optional `libturbojpeg.so.0` and `libcurl.so.4`). Headers for dav1d, libwebp, libavif, and libjxl are vendored; libpng's simplified API and the optional library ABIs are declared inline. A missing optional library falls back cleanly or disables only the format that needs it. Only the FFmpeg elements (`libavcodec-dev`, `libavutil-dev`) and `cutepicfhddec` (CineForm SDK headers) require codec headers at build time.
+- **Portable C + NEON & x86 SIMD:** NEON paths run on AArch64 (and ARMv7 with NEON for `cutepiyuvpack` and `cutepiqtrledec`); `cutepibob`, `cutepiyuvpack`, `cutepianimdec`, `cutepihapdec`, `cutepiqtrledec`, and `common/fast_png.h` also include runtime-dispatched SSE2/SSSE3/AVX2 paths for x86-64, and every plugin includes a portable C fallback.
+- **Hardened against malformed input:** `cutepianimdec`, `cutepipngvdec`, `cutepimjpegdec`, `cutepidav1ddec`, and all FFmpeg-based elements enforce a 32-megapixel frame limit (plus a 512 MB file limit and strict ISOBMFF box/offset bounds checks in `cutepianimdec`). Damaged-file runs in this round (`760 + 624 + 60 + 56` runs) produced no crashes (`gst-launch-1.0` itself sometimes hangs after a demuxer error: 67 of 1500 runs without any of our elements). Known exception: GoPro's CineForm SDK crashed on about 1 in 6600 randomly damaged RGB samples.
 
 ---
 
@@ -287,14 +351,17 @@ Steady-state rate from first frame to last into `fakesink`, median of 5 alternat
 | Idea | Outcome |
 |---|---|
 | Skip PNG checksums (`PNG_IGNORE_ADLER32`, `png_set_crc_action`) | ~1% on 1 thread, within noise on 4: Debian's libpng is not built with `inflateValidate`, so the Adler-32 flag is a no-op |
-| `libdeflate` instead of `zlib` for PNG | 72 vs. 46 fps on 1 thread, but **84 vs. 174 fps on 4**: inflating a whole frame at once saturates the memory bus |
-| `-O3 -mcpu=cortex-a72` instead of `-O2` | No measurable change |
+| `libdeflate` instead of `zlib` for PNG (Pi 4) | 72 vs. 46 fps on 1 thread, but **84 vs. 174 fps on 4**: inflating a whole frame at once saturates the memory bus (`common/stream_inflate.h` now unpacks a few rows at a time in the cache instead, and `libdeflate` is no longer used) |
+| `-O3 -mcpu=cortex-a72` instead of `-O2` | No measurable change for our own plugins; the tuned FFmpeg does use it |
 | NEON fast path in the WebP/APNG compositor | No gain for APNG; WebP dropped 58 → 50 fps (bottleneck is memory passes, not arithmetic) |
 | Four MJPEG workers by default | 7–11% faster, but default of 3 leaves a core free for the rest of the system |
 | CineForm: zero-fill, prefetch, `-mcpu=cortex-a72`, 4 decoders | No gain for 4:2:2 or 4K (memory-bound); RGBA gained 21% and RGB 12-bit 4% from converting rows as decoded and skipping a rounding-mode read |
 | CineForm: dynamic dispatch with 2 frames in flight per worker | No change (82 fps): 1 decoder 44 fps, 2 → 72, 3 → 83, 4 → 78–85; memory bus is the limit |
 | WebP alpha: branchless/division-free blend for clear or opaque pixels | No change: libwebp decode (57 ms CPU/frame) + blend (19 ms) already saturate all four cores |
 | Faster bob deinterlacer or 10-bit packer | No end-to-end gain: bob runs at 145–152 pictures/s (2× hardware decode's 77 fps), and ProRes plays at 72 fps with or without the packer |
+| ProRes: `dc zva` cache-line clearing, target prefetch, 10-/11-bit lookup tables | `dc zva` was slower (27 vs. 29 fps), prefetch was slower, and 10-/11-bit tables were no better than 9-bit (they push coefficients out of L1 cache) |
+| FFV1: register bit reader, `clz` loop, branch-free state update | Register bit reader +2%; `clz` loop -10%; branch-free state update -9% |
+| JPEG XL: one decoder per picture on the Pi 4 | Gave 5–15% on some files and was 2.4× slower on others; all the time is inside `libjxl` (~0.3 s per 4K picture on 4 cores) |
 
 </details>
 
@@ -302,12 +369,18 @@ Steady-state rate from first frame to last into `fakesink`, median of 5 alternat
 
 ## What to optimise next
 
-> **Note:** Nothing in this section is implemented yet.
+> **Note:** The leads below are not in the plugins yet. See [`PERFORMANCE-REPORT.md`](PERFORMANCE-REPORT.md) for the full x86-64 bandwidth-ceiling analysis and exact numbers.
+
+### New leads from the x86-64 investigation (i9-12900H, 16 threads — not yet tested on a Pi 4)
+
+- **HAP as compressed GPU textures *(proposal only, biggest lead)*:** HAP frames are already GPU block-compressed (DXT/BCn), so skipping CPU expansion to RGBA avoids both the decode work and writing 8 MB RGBA frames to RAM (sending **4–8× less data** to the GPU). Single-core CPU ms/frame on the x86-64 PC (stock / `cutepihapdec` / unpack + memory copy): **HAP** `2.6` / `0.73` / `0.16` ms (~16× stock, 4.5× ours), **HAP Alpha** `3.5` / `1.33` / `0.29` ms (~12×, 4.6×), **HAP Q** `8.8` / `2.03` / `0.30` ms (~29×, 6.8×). **Caveats:** CPU-only timing (no GPU upload or draw timed), synthetic clips, Pi 4 GPU driver support for these compressed texture formats is unconfirmed, and it needs an OpenGL path (whereas Pi 4 GL mixing of moving 1080p60 ran at ~16 fps).
+- **JPEG 2000 rank override *(setting only, no code)*:** `GST_PLUGIN_FEATURE_RANK=avdec_jpeg2000:257` (measured at rank 300; `257` matches the `primary + 1` convention in [`codecs/vp8/`](codecs/vp8/)). On the x86-64 PC, lossless RGB 1080p rises from `10.3` → **`74.8` steady fps** on 16 threads (7.3×; `10.2` → `49.6` wall-clock including startup) and `10.3` → **`22.2` fps** on 4 cores; it also plays 4:2:0 and 4:2:2 10-bit clips that `openjpegdec` errors on, with identical lossless output and lossy RGB differing by at most 1 level in `0.054%` of values. **Warning:** `avdec_jpeg2000` **fails on `rgb48` and on 12-bit XYZ (cinema DCP)**, so it must not be a blanket default.
+- **Animated JPEG XL frame parallelism *(prototype only, not in `cutepianimdec`)*:** Running several `libjxl` decoders each taking every *N*th frame via `JxlDecoderSkipFrames` reached ~**98 fps** vs. `66` fps for the current plugin on 16 threads (**57** vs. `46` fps on 4 cores) on the x86-64 PC with identical output hash at 1, 4, and 16 threads. On the Pi 4, however, one decoder per picture gave only 5–15% on some files and was 2.4× slower on others; all the time is inside `libjxl` (~0.3 s per 4K picture on four cores).
 
 ### Findings from auditing stock GStreamer decoders on the Pi 4
 
-- **ProRes 4K (2160p25)** is the only measured stock format that falls below real time (**19–20 fps** with ~3.1 of 4 cores busy) and is the only clear candidate for a new NEON decoder.
-- **JPEG 2000 threading** is a one-property win: `openjpegdec` defaults to `max-threads=0` (**241 ms** per 1080p still) and drops to **113 ms** with `max-threads=4`.
+- **ProRes 4K (2160p25)** falls below real time with the stock decoder (**19–20 fps**). `cutepiproresdec` (tuned build) reaches 31–33 fps on 2160p ProRes 422 HQ (36–39 fps on ProRes 422), enough for 25 and 30 fps material.
+- **JPEG 2000 threading** on the Pi 4 is a one-property win: `openjpegdec` defaults to `max-threads=0` (**241 ms** per 1080p still) and drops to **113 ms** with `max-threads=4`.
 - **Thread tuning on other video decoders** (`thread-type`, `max-threads`, `threads`) changed results by **≤ 5%**.
 - **`playbin` overhead on DNxHR HQ:** 50 fps via `playbin` vs. 139 fps in a direct `qtdemux` pipeline.
 - **Other stills** (per 1080p image, including ~48 ms process startup): JPEG XL 26 ms extra, BMP 66 ms, TIFF 95 ms, 4000×3000 JPEG 109 ms.
@@ -338,7 +411,7 @@ Steady-state rate from first frame to last into `fakesink`, median of 5 alternat
 |---|---|---|
 | **NotchLC** | Media servers (Disguise, Notch) | **High:** intra-only, so parallel frame decode should help like MJPEG; FFmpeg's decoder is likely slow (est.) |
 | **Resolume DXV3** | VJ software (Resolume) | **Medium-high:** same pattern as HAP; first verify GStreamer recognises the files |
-| **JPEG 2000 / DCP** | Cinema packages at events | **Medium:** 2K DCP likely decodes in single-digit fps today (est.); parallel frames + faster colour conversion could make it playable |
+| **JPEG 2000 / DCP** | Cinema packages at events | **Medium:** `avdec_jpeg2000:257` helps lossless/lossy RGB on x86-64 (see [`PERFORMANCE-REPORT.md`](PERFORMANCE-REPORT.md)) but fails on `rgb48` and 12-bit XYZ cinema DCP; 2K DCP likely decodes in single-digit fps on Pi 4 today (est.) |
 | **HEIC / HEIF stills** | iPhone photos | **Medium:** no GStreamer decoder; tiles are HEVC, which the Pi has hardware for |
 | **Image sequences** (DPX, EXR, TIFF) | Post-production | **Medium-low:** storage/memory-bound; read ahead and decode in parallel |
 | **VVC / H.266** | Rare so far | **Medium-low:** two software decoders exist; measure and pick the faster |
@@ -354,17 +427,18 @@ Not worth starting yet: **AV2** (finalised in 2026, no fast decoder or real cont
 
 | Folder | Scope | Contents |
 |---|---|---|
+| [`PERFORMANCE-REPORT.md`](PERFORMANCE-REPORT.md) | 2160p60 on the Pi 4, 10× analysis & x86-64 results | Pi 4 4K table, bandwidth ceilings, x86-64 PC (i9-12900H, 16 threads) codec benchmarks, HAP GPU-texture lead, JPEG 2000 rank setting, animated JXL prototype |
 | [`hardware/`](hardware/) | Pi 4 hardware | ★ Firmware clock settings, overclock, VideoCore/ISP/V3D/memory findings |
 | [`codecs/h264/`](codecs/h264/) | H.264 / AVC | ★ `bcm2835-codec` kernel patches, clock fix, 1080i deinterlacing, measurement pitfalls |
 | [`codecs/hevc/`](codecs/hevc/) | H.265 / HEVC | ★ Hardware decoder clocks, SAND128 tiling, measured rates |
-| [`codecs/mjpeg/`](codecs/mjpeg/), [`codecs/png/`](codecs/png/), [`codecs/av1/`](codecs/av1/), [`codecs/cineform/`](codecs/cineform/), [`codecs/hap/`](codecs/hap/) | Accelerated / added codecs | GStreamer plugins (`cutepimjpegdec`, `cutepipngvdec`, `cutepidav1ddec`, `cutepicfhddec` + ★ AArch64 SDK port, `cutepiqtmkvparse`) and notes |
+| [`codecs/mjpeg/`](codecs/mjpeg/), [`codecs/png/`](codecs/png/), [`codecs/av1/`](codecs/av1/), [`codecs/cineform/`](codecs/cineform/), [`codecs/hap/`](codecs/hap/), [`codecs/qtrle/`](codecs/qtrle/), [`codecs/theora/`](codecs/theora/) | Accelerated / added codecs | GStreamer plugins (`cutepimjpegdec`, `cutepipngvdec`, `cutepidav1ddec`, `cutepicfhddec` + ★ AArch64 SDK port, `cutepiqtmkvparse`, `cutepihapdec`, `cutepiqtrledec`) and notes |
 | [`codecs/animated-images/`](codecs/animated-images/) | GIF, APNG, WebP, AVIF, JXL | `cutepianimdec` plugin; per-format notes in [`gif/`](codecs/gif/), [`apng/`](codecs/apng/), [`webp/`](codecs/webp/), [`avif/`](codecs/avif/), [`jpeg-xl/`](codecs/jpeg-xl/) |
 | [`codecs/vp8/`](codecs/vp8/), [`codecs/wmv/`](codecs/wmv/), [`codecs/ac3/`](codecs/ac3/) | Config / rank fixes | VP8 rank override (9× for two streams), ASF/WMV packaging without hijacking AC-3/MPEG-2 |
-| [`codecs/prores/`](codecs/prores/), [`codecs/dnxhr/`](codecs/dnxhr/), [`codecs/qtrle/`](codecs/qtrle/), [`codecs/ffv1/`](codecs/ffv1/) | Intermediate / lossless | Intra-only QoS fix, 10-bit packing, MKV support/bugs, alpha limits |
-| [`codecs/mpeg2/`](codecs/mpeg2/), [`codecs/mpeg4-asp/`](codecs/mpeg4-asp/), [`codecs/vp9/`](codecs/vp9/), [`codecs/theora/`](codecs/theora/) | Measured software codecs | Decoder choice, 1080i/alpha limits, multi-stream notes |
-| [`common/`](common/) | Shared elements | `cutepibob`, `cutepiyuvpack`, `cutepisysdmabuf` |
+| [`codecs/prores/`](codecs/prores/), [`codecs/dnxhr/`](codecs/dnxhr/), [`codecs/ffv1/`](codecs/ffv1/) | Intermediate / lossless | Intra-only QoS fix, 10-bit packing, MKV support/bugs, alpha limits |
+| [`codecs/mpeg2/`](codecs/mpeg2/), [`codecs/mpeg4-asp/`](codecs/mpeg4-asp/), [`codecs/vp9/`](codecs/vp9/) | Measured software codecs | Decoder choice, 1080i/alpha limits, multi-stream notes |
+| [`common/`](common/) | Shared elements & helpers | `cutepibob`, `cutepiyuvpack`, `cutepisysdmabuf`, the FFmpeg elements, [`fast_png.h`](common/fast_png.h), [`stream_inflate.h`](common/stream_inflate.h) |
 | [`docs/`](docs/) | Guides & upstream | [`intra-only-qos.md`](docs/intra-only-qos.md), [`background-work.md`](docs/background-work.md), [`pitfalls.md`](docs/pitfalls.md), [`upstream/`](docs/upstream/) |
-| [`tools/`](tools/) | Build & test | [`plugin.mk`](tools/plugin.mk), [`smoke-test.sh`](tools/smoke-test.sh) |
+| [`tools/`](tools/) | Build & test | [`plugin.mk`](tools/plugin.mk), [`smoke-test.sh`](tools/smoke-test.sh), [`ffmpeg-neon-test.c`](tools/ffmpeg-neon-test.c), [`restart-test.c`](tools/restart-test.c) |
 
 ---
 
@@ -374,7 +448,7 @@ Not worth starting yet: **AV2** (finalised in 2026, no fast decoder or real cont
 The firmware holds the H.264 block at 250 MHz unless the ARM is running at full speed, and `bcm2835-codec` never requests a higher clock. Add `h264_freq_min=500`, `isp_freq_min=500`, and `core_freq_min=500` to `config.txt` ([`hardware/firmware-clocks/`](hardware/firmware-clocks/)). 1080p decode rises from 54 to 90 fps.
 
 **How do I deinterlace 1080i on a Raspberry Pi 4 in real time?**
-GStreamer's `deinterlace` reads uncached hardware frames twice (~60 pictures/s). [`common/bob-deinterlacer-neon/`](common/bob-deinterlacer-neon/) (`cutepibob`) reads each row once and reaches 124 pictures/s, matching `deinterlace method=linear fields=all`. Left unset, it follows the stream's field order in caps; set `tff` to override.
+GStreamer's `deinterlace` reads uncached hardware frames twice (~60 pictures/s). [`common/bob-deinterlacer-neon/`](common/bob-deinterlacer-neon/) (`cutepibob`) reads each row once and reaches 124 pictures/s, matching `deinterlace method=linear fields=all`. Left unset, it follows the stream's field order in caps or pictures; set `tff` to override.
 
 **How do I play AV1 smoothly on a Raspberry Pi 4?**
 Use dav1d instead of libaom: [`codecs/av1/`](codecs/av1/) (`cutepidav1ddec`) loads system `libdav1d.so.7` and decodes 1080p at 108 fps (3.2× GStreamer's default `av1dec`) with identical pictures.
@@ -383,7 +457,7 @@ Use dav1d instead of libaom: [`codecs/av1/`](codecs/av1/) (`cutepidav1ddec`) loa
 GStreamer 1.26's `webpdec` handles WebP stills only, and stock Raspberry Pi OS lacks APNG demuxing and AVIF-sequence/JPEG XL playback (FFmpeg 7.1 cannot decode animated WebP either). [`codecs/animated-images/`](codecs/animated-images/) (`cutepianimdec`) adds all five with alpha and frame-parallel decoding.
 
 **Can ProRes, DNxHR, CineForm, or HAP play on a Raspberry Pi 4?**
-Yes at 1080p in software: ProRes 422 decodes at 74–88 fps, DNxHR HQ at 142–146 fps, HAP at 96 fps, and CineForm at 81 fps with the ported SDK ([`codecs/cineform/`](codecs/cineform/)). 4K ProRes (21 fps) and 4K CineForm (23 fps) are too slow. HAP and DNxHR in MKV need [`codecs/hap/`](codecs/hap/). Disable QoS on intra-only decoders ([`docs/intra-only-qos.md`](docs/intra-only-qos.md)) so brief stalls do not trigger seconds of dropped frames.
+Yes at 1080p in software: ProRes 422 decodes at 74–88 fps, DNxHR HQ at 142–146 fps, HAP at 96 fps, and CineForm 4:2:2 at 203–216 fps on real footage ([`codecs/cineform/`](codecs/cineform/)). At 2160p, ProRes 422 reaches 36–39 fps (422 HQ: 31–33 fps) with `cutepiproresdec` (tuned build), CineForm 4:2:2 reaches 54–64 fps, and HAP reaches 62–66 fps. HAP and DNxHR in MKV need [`codecs/hap/`](codecs/hap/). Disable QoS on intra-only decoders ([`docs/intra-only-qos.md`](docs/intra-only-qos.md)) so brief stalls do not trigger seconds of dropped frames.
 
 **Is overclocking needed?**
 No. The big H.264 jump (54 → 90 fps) comes from keeping the codec clocks at their *stock* maximum. The optional overclock adds roughly 9% more.
@@ -413,6 +487,6 @@ Yes for the GStreamer plugins (portable C with NEON paths). No for the firmware 
 | Vendored headers: libavif | **BSD-2-Clause** | [`codecs/animated-images/frame-parallel-animated-decoder/include/LICENSE.libavif`](codecs/animated-images/frame-parallel-animated-decoder/include/LICENSE.libavif) |
 | Vendored headers: libjxl | **BSD-3-Clause** | [`codecs/animated-images/frame-parallel-animated-decoder/include/LICENSE.libjxl`](codecs/animated-images/frame-parallel-animated-decoder/include/LICENSE.libjxl) |
 
-The plugins load external shared libraries (`libdav1d`, `libpng`, `libwebp`, `libavif`, `libjxl`, and `libcutepi-cfhd.so`) at run time (`dlopen` / `dlmopen`).
+The plugins load external shared libraries (`libdav1d`, `libpng`, `libwebp`, `libavif`, `libjxl`, `libcutepi-cfhd.so`, plus optional `libturbojpeg` and `libcurl`) at run time (`dlopen` / `dlmopen`). The FFmpeg elements link against `libavcodec` and `libavutil`; `make tuned` links a private LGPL build of FFmpeg 8.1.4 into the plugin, with our changes in [`common/zero-copy-ffmpeg-decoder/ffmpeg/`](common/zero-copy-ffmpeg-decoder/ffmpeg/).
 
 <sub>Keywords: Raspberry Pi 4 video decoding performance, Raspberry Pi hardware video acceleration, BCM2711, VideoCore VI, V3D, V4L2 M2M, bcm2835-codec, v4l2h264dec, h264_v4l2m2m, rpi-hevc-dec, config.txt h264_freq, isp_freq, core_freq, GStreamer plugin, gst-launch-1.0, playbin, decodebin, NEON SIMD, AArch64, ARM64, Cortex-A72, deinterlace 1080i, bob deinterlacer, Motion JPEG decoder, MJPEG multithreaded, PNG video, animated GIF, APNG, animated WebP, AVIF sequence, JPEG XL animation, AV1 dav1d GStreamer, VP8 VP9 libvpx, Theora, ProRes, DNxHR, DNxHD, CineForm SDK ARM port, sse2neon, HAP codec Matroska, QuickTime Animation qtrle, FFV1, WMV ASF, dma-buf, dma-heap, CMA, zero-copy EGLImage, kmssink, glvideomixer, QoS, frame dropping, video playback stutter Raspberry Pi, picture quality PSNR.</sub>

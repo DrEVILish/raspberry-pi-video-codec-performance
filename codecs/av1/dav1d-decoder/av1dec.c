@@ -13,8 +13,10 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 #include <gst/video/gstvideodecoder.h>
+#include "../../../common/aligned_pool.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include "dav1d/dav1d.h"
 
@@ -31,13 +33,154 @@ static struct {
   void (*close) (Dav1dContext **);
   void (*flush) (Dav1dContext *);
   uint8_t *(*data_create) (Dav1dData *, size_t);
+  int (*data_wrap) (Dav1dData *, const uint8_t *, size_t, void (*) (const uint8_t *, void *), void *);
   void (*data_unref) (Dav1dData *);
   void (*picture_unref) (Dav1dPicture *);
 } lib;
 
+/* ---- pooled aligned GstAllocator for dav1d pictures --------------------- */
+
+typedef struct {
+  GstMemory mem;
+  uint8_t *buf;
+  size_t alloc_size; /* >0 on root allocation; 0 on shared sub-memory */
+} Dav1dMem;
+
+typedef struct {
+  GstAllocator parent;
+  GMutex lock;
+  size_t slab_size;
+  GPtrArray *free_slabs;
+  guint max_slabs;
+} Dav1dMemAllocator;
+
+typedef struct { GstAllocatorClass parent_class; } Dav1dMemAllocatorClass;
+GType dav1d_mem_allocator_get_type (void);
+G_DEFINE_TYPE (Dav1dMemAllocator, dav1d_mem_allocator, GST_TYPE_ALLOCATOR);
+
+static gpointer
+dav1d_mem_map (GstMemory * m, gsize maxsize, GstMapFlags flags)
+{
+  return ((Dav1dMem *) m)->buf; /* gst_memory_map adds the offset */
+}
+
+static void
+dav1d_mem_unmap (GstMemory * m)
+{
+}
+
+static GstMemory *
+dav1d_mem_share (GstMemory * m, gssize offset, gssize size)
+{
+  Dav1dMem *orig = (Dav1dMem *) m;
+  GstMemory *parent = m->parent ? m->parent : m;
+  if (size == -1)
+    size = (gssize) m->size - offset;
+  Dav1dMem *sub = g_new0 (Dav1dMem, 1);
+  sub->buf = orig->buf;
+  sub->alloc_size = 0;
+  gst_memory_init (GST_MEMORY_CAST (sub), GST_MEMORY_FLAGS (parent) | GST_MEMORY_FLAG_READONLY,
+      m->allocator, gst_memory_ref (parent), m->maxsize, m->align, m->offset + (gsize) offset, (gsize) size);
+  return GST_MEMORY_CAST (sub);
+}
+
+static gboolean
+dav1d_mem_is_span (GstMemory * m1, GstMemory * m2, gsize * offset)
+{
+  return FALSE;
+}
+
+static void
+dav1d_mem_free (GstAllocator * a, GstMemory * m)
+{
+  Dav1dMemAllocator *da = (Dav1dMemAllocator *) a;
+  Dav1dMem *dm = (Dav1dMem *) m;
+  if (m->parent) {
+    gst_memory_unref (m->parent);
+  } else if (dm->buf) {
+    g_mutex_lock (&da->lock);
+    if (dm->alloc_size == da->slab_size && da->free_slabs->len < da->max_slabs)
+      g_ptr_array_add (da->free_slabs, dm->buf);
+    else
+      free (dm->buf);
+    g_mutex_unlock (&da->lock);
+  }
+  g_free (dm);
+}
+
+static void
+dav1d_mem_allocator_finalize (GObject * o)
+{
+  Dav1dMemAllocator *da = (Dav1dMemAllocator *) o;
+  for (guint i = 0; i < da->free_slabs->len; i++)
+    free (g_ptr_array_index (da->free_slabs, i));
+  g_ptr_array_free (da->free_slabs, TRUE);
+  g_mutex_clear (&da->lock);
+  G_OBJECT_CLASS (dav1d_mem_allocator_parent_class)->finalize (o);
+}
+
+static void
+dav1d_mem_allocator_class_init (Dav1dMemAllocatorClass * k)
+{
+  G_OBJECT_CLASS (k)->finalize = dav1d_mem_allocator_finalize;
+  GST_ALLOCATOR_CLASS (k)->free = dav1d_mem_free;
+}
+
+static void
+dav1d_mem_allocator_init (Dav1dMemAllocator * da)
+{
+  GstAllocator *a = GST_ALLOCATOR (da);
+  a->mem_type = "CutepiDav1dMem";
+  a->mem_map = dav1d_mem_map;
+  a->mem_unmap = dav1d_mem_unmap;
+  a->mem_share = dav1d_mem_share;
+  a->mem_is_span = dav1d_mem_is_span;
+  GST_OBJECT_FLAG_SET (a, GST_ALLOCATOR_FLAG_CUSTOM_ALLOC);     /* copies are made with the default allocator */
+  g_mutex_init (&da->lock);
+  da->free_slabs = g_ptr_array_new ();
+  da->max_slabs = 24;
+}
+
+static Dav1dMemAllocator *
+dav1d_mem_allocator_new (guint max_slabs)
+{
+  Dav1dMemAllocator *da = g_object_new (dav1d_mem_allocator_get_type (), NULL);
+  gst_object_ref_sink (da);
+  da->max_slabs = max_slabs;
+  return da;
+}
+
+static GstMemory *
+dav1d_mem_alloc (Dav1dMemAllocator * da, size_t size)
+{
+  size_t asize = (size + 63) & ~(size_t) 63;
+  uint8_t *buf = NULL;
+  g_mutex_lock (&da->lock);
+  if (da->slab_size != asize) {
+    for (guint i = 0; i < da->free_slabs->len; i++)
+      free (g_ptr_array_index (da->free_slabs, i));
+    g_ptr_array_set_size (da->free_slabs, 0);
+    da->slab_size = asize;
+  }
+  if (da->free_slabs->len > 0)
+    buf = g_ptr_array_remove_index_fast (da->free_slabs, da->free_slabs->len - 1);
+  g_mutex_unlock (&da->lock);
+  if (!buf) {
+    buf = aligned_alloc (64, asize);
+    if (!buf)
+      return NULL;
+  }
+  Dav1dMem *dm = g_new0 (Dav1dMem, 1);
+  dm->buf = buf;
+  dm->alloc_size = asize;
+  gst_memory_init (GST_MEMORY_CAST (dm), 0, GST_ALLOCATOR_CAST (da), NULL, asize, 63, 0, size);
+  return GST_MEMORY_CAST (dm);
+}
+
 typedef struct {
   GstVideoDecoder parent;
   Dav1dContext *ctx;
+  Dav1dMemAllocator *alloc;
   gint n_threads, max_frame_delay;
   gint out_w, out_h, out_layout, out_bpc;       /* the negotiated output, to renegotiate on change */
   GstVideoCodecState *input_state;              /* frame rate and pixel aspect for the output caps */
@@ -54,7 +197,7 @@ enum { PROP_0, PROP_N_THREADS, PROP_MAX_FRAME_DELAY, PROP_ZERO_COPY };
 static GstStaticPadTemplate sink_tmpl = GST_STATIC_PAD_TEMPLATE ("sink", GST_PAD_SINK, GST_PAD_ALWAYS,
     GST_STATIC_CAPS ("video/x-av1, stream-format=(string)obu-stream, alignment=(string)tu"));
 static GstStaticPadTemplate src_tmpl = GST_STATIC_PAD_TEMPLATE ("src", GST_PAD_SRC, GST_PAD_ALWAYS,
-    GST_STATIC_CAPS ("video/x-raw, format=(string){ I420, I420_10LE, Y42B, I422_10LE, Y444, Y444_10LE, GRAY8, GRAY10_LE16 }"));
+    GST_STATIC_CAPS ("video/x-raw, format=(string){ I420, I420_10LE, Y42B, I422_10LE, Y444, Y444_10LE, I420_12LE, I422_12LE, Y444_12LE, GRAY8, GRAY10_LE16, GBR, GBR_10LE, GBR_12LE }"));
 
 /* dav1d decodes into GstMemory we allocate (same layout as its default allocator: 128-aligned size, 64-aligned
  * strides, +64 bytes on strides that are a multiple of 1024), so a finished picture can go downstream without a
@@ -62,6 +205,7 @@ static GstStaticPadTemplate src_tmpl = GST_STATIC_PAD_TEMPLATE ("src", GST_PAD_S
 static int
 alloc_picture (Dav1dPicture * p, void *cookie)
 {
+  CutepiDav1dDec *self = cookie;
   int hbd = p->p.bpc > 8;
   int aw = (p->p.w + 127) & ~127, ah = (p->p.h + 127) & ~127;
   int ss_ver = p->p.layout == DAV1D_PIXEL_LAYOUT_I420;
@@ -72,8 +216,7 @@ alloc_picture (Dav1dPicture * p, void *cookie)
   if (uvs && !(uvs & 1023))
     uvs += DAV1D_PICTURE_ALIGNMENT;
   size_t ysz = (size_t) ys * ah, uvsz = (size_t) uvs * (ah >> ss_ver);
-  GstAllocationParams ap = { .align = DAV1D_PICTURE_ALIGNMENT - 1 };
-  GstMemory *m = gst_allocator_alloc (NULL, ysz + 2 * uvsz + DAV1D_PICTURE_ALIGNMENT, &ap);
+  GstMemory *m = dav1d_mem_alloc (self->alloc, ysz + 2 * uvsz + DAV1D_PICTURE_ALIGNMENT);
   if (!m)
     return DAV1D_ERR (ENOMEM);
   GstMapInfo mi;
@@ -84,6 +227,7 @@ alloc_picture (Dav1dPicture * p, void *cookie)
   p->stride[0] = ys;
   p->stride[1] = uvs;
   gst_memory_unmap (m, &mi);    /* system memory: the pointer stays valid while the memory lives */
+  GST_MINI_OBJECT_FLAG_SET (m, GST_MEMORY_FLAG_READONLY);        /* downstream filters must copy: it stays a reference */
   p->allocator_data = m;
   return 0;
 }
@@ -101,24 +245,43 @@ d_decide_allocation (GstVideoDecoder * dec, GstQuery * q)
   self->zero_copy = self->allow_zero_copy && gst_query_find_allocation_meta (q, GST_VIDEO_META_API_TYPE, NULL);
   GST_INFO_OBJECT (self, "downstream %s GstVideoMeta: %s", self->zero_copy ? "takes" : "lacks",
       self->zero_copy ? "zero-copy output" : "copying each picture");
+  cutepi_align_query (q);
   return GST_VIDEO_DECODER_CLASS (cutepi_dav1d_dec_parent_class)->decide_allocation (dec, q);
+}
+
+/* The pictures dav1d works on at once. */
+static guint
+frame_delay (CutepiDav1dDec * self)
+{
+  guint n = self->n_threads > 0 ? (guint) self->n_threads : g_get_num_processors (), auto_delay = 1;
+  while (auto_delay * auto_delay < n)
+    auto_delay++;
+  return self->max_frame_delay > 0 ? MIN ((guint) self->max_frame_delay, n) : MIN (auto_delay, 8);
 }
 
 static gboolean
 d_start (GstVideoDecoder * dec)
 {
   CutepiDav1dDec *self = (CutepiDav1dDec *) dec;
+  guint delay = (guint) (self->max_frame_delay > 0 ? self->max_frame_delay : 4);
+  if (!self->alloc)
+    self->alloc = dav1d_mem_allocator_new (delay + 20);
+  else
+    self->alloc->max_slabs = delay + 20;
   struct { Dav1dSettings s; char spare[512]; } sb;      /* a newer libdav1d may write more fields than the bundled header */
   Dav1dSettings *s = &sb.s;
   lib.default_settings (s);
   s->n_threads = self->n_threads;       /* 0: one per core */
   s->max_frame_delay = self->max_frame_delay;
   s->apply_grain = 1;
+  s->all_layers = 0;            /* of a layered stream, the best layer only */
+  s->frame_size_limit = 32u << 20;      /* the size comes from the file: refuse more than 32 megapixels */
   s->allocator.cookie = self;
   s->allocator.alloc_picture_callback = alloc_picture;
   s->allocator.release_picture_callback = release_picture;
   int r = lib.open (&self->ctx, s);
   if (r < 0) {
+    gst_clear_object (&self->alloc);
     GST_ELEMENT_ERROR (self, LIBRARY, INIT, ("dav1d_open failed: %d", r), (NULL));
     return FALSE;
   }
@@ -132,14 +295,21 @@ d_stop (GstVideoDecoder * dec)
   CutepiDav1dDec *self = (CutepiDav1dDec *) dec;
   if (self->ctx)
     lib.close (&self->ctx);
+  gst_clear_object (&self->alloc);
   g_clear_pointer (&self->input_state, gst_video_codec_state_unref);
   return TRUE;
 }
+
+static GstFlowReturn drain_pictures (CutepiDav1dDec * self, gboolean all);
 
 static gboolean
 d_set_format (GstVideoDecoder * dec, GstVideoCodecState * state)
 {
   CutepiDav1dDec *self = (CutepiDav1dDec *) dec;
+  if (self->ctx && self->input_state) {
+    drain_pictures (self, TRUE);        /* the old stream's pictures, under its caps */
+    lib.flush (self->ctx);
+  }
   g_clear_pointer (&self->input_state, gst_video_codec_state_unref);
   self->input_state = gst_video_codec_state_ref (state);
   self->out_w = -1;     /* renegotiate on the next picture */
@@ -159,6 +329,12 @@ static GstVideoFormat
 picture_format (const Dav1dPicture * p)
 {
   gboolean hi = p->p.bpc > 8;
+  if (p->p.layout == DAV1D_PIXEL_LAYOUT_I444 && p->seq_hdr && p->seq_hdr->mtrx == DAV1D_MC_IDENTITY)
+    return p->p.bpc == 12 ? GST_VIDEO_FORMAT_GBR_12LE : hi ? GST_VIDEO_FORMAT_GBR_10LE : GST_VIDEO_FORMAT_GBR;
+  if (p->p.bpc == 12)
+    return p->p.layout == DAV1D_PIXEL_LAYOUT_I420 ? GST_VIDEO_FORMAT_I420_12LE :
+        p->p.layout == DAV1D_PIXEL_LAYOUT_I422 ? GST_VIDEO_FORMAT_I422_12LE :
+        p->p.layout == DAV1D_PIXEL_LAYOUT_I444 ? GST_VIDEO_FORMAT_Y444_12LE : GST_VIDEO_FORMAT_UNKNOWN;
   switch (p->p.layout) {
     case DAV1D_PIXEL_LAYOUT_I400: return hi ? GST_VIDEO_FORMAT_GRAY10_LE16 : GST_VIDEO_FORMAT_GRAY8;
     case DAV1D_PIXEL_LAYOUT_I420: return hi ? GST_VIDEO_FORMAT_I420_10LE : GST_VIDEO_FORMAT_I420;
@@ -206,9 +382,15 @@ output_picture (CutepiDav1dDec * self, Dav1dPicture * p)
       return GST_FLOW_ERROR;
     }
     GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, fmt, p->p.w, p->p.h, self->input_state);
-    set_colorimetry (st, p);
-    gst_video_codec_state_unref (st);
-    if (!gst_video_decoder_negotiate (dec)) {
+    if (st) {
+      set_colorimetry (st, p);
+      if (st->info.fps_n > 0) {
+        GstClockTime t = gst_util_uint64_scale ((frame_delay (self) - 1) * GST_SECOND, st->info.fps_d, st->info.fps_n);
+        gst_video_decoder_set_latency (dec, t, t);
+      }
+      gst_video_codec_state_unref (st);
+    }
+    if (!st || !gst_video_decoder_negotiate (dec)) {  /* no st: GStreamer refuses the size */
       lib.picture_unref (p);
       gst_video_decoder_release_frame (dec, frame);
       return GST_FLOW_NOT_NEGOTIATED;
@@ -276,11 +458,13 @@ output_picture (CutepiDav1dDec * self, Dav1dPicture * p)
   return gst_video_decoder_finish_frame (dec, frame);
 }
 
-/* Collect every picture dav1d has ready. Returns OK when it wants more data. */
+/* Hands out the next picture if dav1d has one ready, or all of them. Asked twice without new data in between, dav1d
+ * waits for every frame it works on: that wastes its frame threads, and hangs it on some damaged files. So only at the
+ * end of a stream. */
 static GstFlowReturn
-drain_pictures (CutepiDav1dDec * self)
+drain_pictures (CutepiDav1dDec * self, gboolean all)
 {
-  for (;;) {
+  do {
     Dav1dPicture p = { 0 };
     int r = lib.get_picture (self->ctx, &p);
     if (r == DAV1D_ERR (EAGAIN))
@@ -288,32 +472,77 @@ drain_pictures (CutepiDav1dDec * self)
     if (r < 0) {
       GstFlowReturn ret = GST_FLOW_OK;
       GST_VIDEO_DECODER_ERROR (self, 1, STREAM, DECODE, ("dav1d_get_picture failed"), ("error %d", r), ret);
-      return ret;
+      if (ret != GST_FLOW_OK)
+        return ret;
+      continue;
     }
+    if (!p.data[0])
+      continue;
     GstFlowReturn ret = output_picture (self, &p);
     if (ret != GST_FLOW_OK)
       return ret;
-  }
+  } while (all);
+  return GST_FLOW_OK;
+}
+
+typedef struct {
+  GstBuffer *buf;
+  GstMapInfo mi;
+} Av1InputWrap;
+
+static void
+free_input_wrap (const uint8_t * data, void *cookie)
+{
+  Av1InputWrap *w = cookie;
+  gst_buffer_unmap (w->buf, &w->mi);
+  gst_buffer_unref (w->buf);
+  g_free (w);
 }
 
 static GstFlowReturn
 d_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
 {
   CutepiDav1dDec *self = (CutepiDav1dDec *) dec;
-  GstMapInfo mi;
-  if (!gst_buffer_map (frame->input_buffer, &mi, GST_MAP_READ)) {
+  if (!gst_buffer_get_size (frame->input_buffer)) {
     gst_video_decoder_release_frame (dec, frame);
-    return GST_FLOW_ERROR;
+    return GST_FLOW_OK;
   }
+  /* Frames dav1d will give no picture for (damaged) would pile up here. */
+  GstVideoCodecFrame *old;
+  while ((old = gst_video_decoder_get_oldest_frame (dec)) &&
+      old->system_frame_number + 2 * frame_delay (self) + 2 < frame->system_frame_number)
+    gst_video_decoder_release_frame (dec, old);
+  g_clear_pointer (&old, gst_video_codec_frame_unref);
   Dav1dData d = { 0 };
-  uint8_t *buf = lib.data_create (&d, mi.size);
-  if (!buf) {
+  if (lib.data_wrap) {
+    Av1InputWrap *w = g_new (Av1InputWrap, 1);
+    w->buf = gst_buffer_ref (frame->input_buffer);
+    if (!gst_buffer_map (w->buf, &w->mi, GST_MAP_READ)) {
+      gst_buffer_unref (w->buf);
+      g_free (w);
+      gst_video_decoder_release_frame (dec, frame);
+      return GST_FLOW_ERROR;
+    }
+    if (lib.data_wrap (&d, w->mi.data, w->mi.size, free_input_wrap, w) < 0) {
+      free_input_wrap (w->mi.data, w);
+      gst_video_decoder_release_frame (dec, frame);
+      return GST_FLOW_ERROR;
+    }
+  } else {
+    GstMapInfo mi;
+    if (!gst_buffer_map (frame->input_buffer, &mi, GST_MAP_READ)) {
+      gst_video_decoder_release_frame (dec, frame);
+      return GST_FLOW_ERROR;
+    }
+    uint8_t *buf = lib.data_create (&d, mi.size);
+    if (!buf) {
+      gst_buffer_unmap (frame->input_buffer, &mi);
+      gst_video_decoder_release_frame (dec, frame);
+      return GST_FLOW_ERROR;
+    }
+    memcpy (buf, mi.data, mi.size);
     gst_buffer_unmap (frame->input_buffer, &mi);
-    gst_video_decoder_release_frame (dec, frame);
-    return GST_FLOW_ERROR;
   }
-  memcpy (buf, mi.data, mi.size);
-  gst_buffer_unmap (frame->input_buffer, &mi);
   d.m.offset = frame->system_frame_number;
   d.m.timestamp = GST_CLOCK_TIME_IS_VALID (frame->pts) ? (int64_t) frame->pts : INT64_MIN;
   gst_video_codec_frame_unref (frame);  /* the decoder keeps its own reference until the picture comes out */
@@ -327,7 +556,7 @@ d_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
       return ret;
     }
     /* EAGAIN: dav1d holds pictures it must hand out before it takes more data. */
-    ret = drain_pictures (self);
+    ret = drain_pictures (self, FALSE);
     if (ret != GST_FLOW_OK) {
       lib.data_unref (&d);
       return ret;
@@ -341,7 +570,7 @@ static GstFlowReturn
 d_drain (GstVideoDecoder * dec)
 {
   CutepiDav1dDec *self = (CutepiDav1dDec *) dec;
-  return self->ctx ? drain_pictures (self) : GST_FLOW_OK;
+  return self->ctx ? drain_pictures (self, TRUE) : GST_FLOW_OK;
 }
 
 static void
@@ -383,7 +612,7 @@ cutepi_dav1d_dec_class_init (CutepiDav1dDecClass * k)
   g_object_class_install_property (ok, PROP_N_THREADS, g_param_spec_int ("n-threads", "Threads",
           "dav1d worker threads (0: one per core)", 0, 256, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
   g_object_class_install_property (ok, PROP_MAX_FRAME_DELAY, g_param_spec_int ("max-frame-delay", "Max frame delay",
-          "frames decoded in parallel (0: dav1d's choice, 2 on four cores)", 0, 256, 4,
+          "frames decoded in parallel (0: dav1d's choice, default: 4..16 by CPU count)", 0, 256, 4,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
   g_object_class_install_property (ok, PROP_ZERO_COPY, g_param_spec_boolean ("zero-copy", "Zero copy",
           "hand dav1d's picture buffers downstream when it takes GstVideoMeta (off: copy every picture)", TRUE,
@@ -409,7 +638,7 @@ cutepi_dav1d_dec_init (CutepiDav1dDec * self)
   gst_video_decoder_set_packetized (GST_VIDEO_DECODER (self), TRUE);
   gst_video_decoder_set_needs_format (GST_VIDEO_DECODER (self), TRUE);
   self->allow_zero_copy = TRUE;
-  self->max_frame_delay = 4; /* not dav1d's 2 on four cores: 115 -> 133 fps at 1080p on a Pi 4, same pictures */
+  self->max_frame_delay = CLAMP ((gint) g_get_num_processors (), 4, 16);
 }
 
 /* Loads libdav1d.so.7; 0 if it is missing or lacks an entry point. */
@@ -428,6 +657,7 @@ load_lib (void)
   SYM (close, "dav1d_close");
   SYM (flush, "dav1d_flush");
   SYM (data_create, "dav1d_data_create");
+  *(void **) &lib.data_wrap = dlsym (h, "dav1d_data_wrap");
   SYM (data_unref, "dav1d_data_unref");
   SYM (picture_unref, "dav1d_picture_unref");
 #undef SYM

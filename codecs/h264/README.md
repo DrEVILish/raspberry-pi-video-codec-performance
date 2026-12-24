@@ -4,6 +4,12 @@ The Pi 4 has a hardware H.264 decoder and encoder in the VideoCore. Linux expose
 V4L2 stateful driver: decoder `/dev/video10`, encoder `/dev/video11`, ISP `/dev/video12`. GStreamer uses them as
 `v4l2h264dec`/`v4l2h264enc`, FFmpeg as `h264_v4l2m2m`.
 
+**Hardware limits:** 8-bit 4:2:0 up to High profile, and at most 1920 pixels in either direction. The driver advertises
+level 5.1, but a 4K stream ends in "internal data stream error". Larger pictures and High 10, 4:2:2 and 4:4:4 need
+software: `cutepih264dec` ([`../../common/zero-copy-ffmpeg-decoder/`](../../common/zero-copy-ffmpeg-decoder/)) accepts
+exactly those, so autoplugging picks it only where the hardware can't work. **2160p60 H.264 is not possible on a Pi 4:**
+it needs 1.94 million macroblocks a second and the hardware does about 0.8 million.
+
 ## What is here
 
 | Change | Gain | Where |
@@ -59,7 +65,8 @@ What did not work, so you needn't try it:
 
 There is no hardware decoder for it; FFmpeg's software decoder does it.
 - **Use frame threads:** `ffmpeg -thread_type frame` decodes a 1080p60 High 10 test file at 70.6 fps, against
-  35.3 fps with slice threads. GStreamer's `avdec_h264` exposes this as `thread-type`.
+  35.3 fps with slice threads. GStreamer's `avdec_h264` and `cutepih264dec` already do this
+  for files.
 - **Convert 10-bit for display** with `cutepiyuvpack` (I420_10LE → I420) instead of `videoconvert`.
 
 ## Pitfalls when measuring

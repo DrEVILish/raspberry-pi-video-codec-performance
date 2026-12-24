@@ -53,7 +53,6 @@ struct _SysDmabuf {
   gint stride[GST_VIDEO_MAX_PLANES];
   GMutex lock;
   GCond cond;
-  gboolean flushing;
 };
 typedef struct { GstBaseTransformClass parent; } SysDmabufClass;
 GType cutepi_sys_dmabuf_get_type (void);
@@ -226,21 +225,21 @@ slot_released (gpointer data)
   gst_object_unref (self);
 }
 
-/* A free slot (allocating one while fewer than RING exist), waiting up to 2 s for one to come back. */
+/* A free slot (allocating one while fewer than RING exist), waiting until one comes back or the pad flushes. */
 static Slot *
 slot_take (SysDmabuf * self)
 {
   Slot *slot = NULL;
-  gint64 end = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
   g_mutex_lock (&self->lock);
-  while (!self->flushing) {
+  while (!GST_PAD_IS_FLUSHING (GST_BASE_TRANSFORM_SINK_PAD (self))) {
     for (int i = 0; i < self->nslots && !slot; i++)
-      if (!self->slots[i]->busy)
+      if (!self->slots[i]->busy && GST_MINI_OBJECT_REFCOUNT_VALUE (self->slots[i]->mem) == 1)
         slot = self->slots[i];
     if (!slot && self->nslots < RING && (slot = slot_new (self)))
       self->slots[self->nslots++] = slot;
-    if (slot || !g_cond_wait_until (&self->cond, &self->lock, end))
+    if (slot || self->nslots == 0)
       break;
+    g_cond_wait_until (&self->cond, &self->lock, g_get_monotonic_time () + 2 * G_TIME_SPAN_MILLISECOND);
   }
   if (slot)
     slot->busy = TRUE;
@@ -254,7 +253,7 @@ s_prepare_output_buffer (GstBaseTransform * bt, GstBuffer * inbuf, GstBuffer ** 
   SysDmabuf *self = (SysDmabuf *) bt;
   Slot *slot = slot_take (self);
   if (!slot) {
-    if (self->flushing)
+    if (GST_PAD_IS_FLUSHING (GST_BASE_TRANSFORM_SINK_PAD (self)))
       return GST_FLOW_FLUSHING;
     GST_ELEMENT_ERROR (self, RESOURCE, NO_SPACE_LEFT, ("no dma-heap buffer free"), (NULL));
     return GST_FLOW_ERROR;
@@ -281,7 +280,7 @@ s_prepare_output_buffer (GstBaseTransform * bt, GstBuffer * inbuf, GstBuffer ** 
     int h = GST_VIDEO_FRAME_COMP_HEIGHT (&f, p);
     uint8_t *dst = slot->map + self->offset[p];
     if (sstr == self->stride[p])
-      memcpy (dst, src, (size_t) sstr * h);
+      memcpy (dst, src, (size_t) sstr * (h - 1) + rowb);
     else
       for (int y = 0; y < h; y++)
         memcpy (dst + (size_t) y * self->stride[p], src + (size_t) y * sstr, rowb);
@@ -325,7 +324,6 @@ s_start (GstBaseTransform * bt)
     return FALSE;
   }
   self->alloc = gst_dmabuf_allocator_new ();
-  self->flushing = FALSE;
   return TRUE;
 }
 
@@ -334,8 +332,6 @@ s_stop (GstBaseTransform * bt)
 {
   SysDmabuf *self = (SysDmabuf *) bt;
   g_mutex_lock (&self->lock);
-  self->flushing = TRUE;
-  g_cond_broadcast (&self->cond);
   slots_drop (self);
   g_mutex_unlock (&self->lock);
   gst_clear_object (&self->alloc);      /* memories still downstream hold their own reference */
@@ -343,19 +339,6 @@ s_stop (GstBaseTransform * bt)
     close (self->heap);
   self->heap = -1;
   return TRUE;
-}
-
-static gboolean
-s_sink_event (GstBaseTransform * bt, GstEvent * ev)
-{
-  SysDmabuf *self = (SysDmabuf *) bt;
-  if (GST_EVENT_TYPE (ev) == GST_EVENT_FLUSH_START || GST_EVENT_TYPE (ev) == GST_EVENT_FLUSH_STOP) {
-    g_mutex_lock (&self->lock);
-    self->flushing = GST_EVENT_TYPE (ev) == GST_EVENT_FLUSH_START;
-    g_cond_broadcast (&self->cond);
-    g_mutex_unlock (&self->lock);
-  }
-  return GST_BASE_TRANSFORM_CLASS (cutepi_sys_dmabuf_parent_class)->sink_event (bt, ev);
 }
 
 static void
@@ -384,7 +367,6 @@ cutepi_sys_dmabuf_class_init (SysDmabufClass * k)
   bk->propose_allocation = s_propose_allocation;
   bk->start = s_start;
   bk->stop = s_stop;
-  bk->sink_event = s_sink_event;
   bk->passthrough_on_same_caps = FALSE;
   slot_quark = g_quark_from_static_string ("cutepi-sysdmabuf-slot");
   GST_DEBUG_CATEGORY_INIT (sysdmabuf_debug, "cutepisysdmabuf", 0, "system memory to dmabuf");
@@ -417,7 +399,7 @@ cutepi_sysdmabuf_register (GstPlugin * plugin)
 static gboolean
 plugin_init (GstPlugin * p)
 {
-  return cutepi_sysdmabuf_register (p);
+  return gst_element_register (p, "cutepisysdmabuf", GST_RANK_NONE, cutepi_sys_dmabuf_get_type ());
 }
 GST_PLUGIN_DEFINE (GST_VERSION_MAJOR, GST_VERSION_MINOR, cutepisysdmabuf, "Copy video into system dma-heap buffers for zero-copy GPU import", plugin_init, "1.0", "LGPL",
     "raspberry-pi-video-codec-performance", "https://github.com/DrEVILish/raspberry-pi-video-codec-performance")

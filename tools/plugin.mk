@@ -19,10 +19,12 @@ SYSTEM_PLUGINDIR ?= $(shell pkg-config --variable=pluginsdir gstreamer-1.0)
 
 all: $(PLUGIN)
 
-$(PLUGIN): $(SRCS)
+# headers too, or a change in common/ would leave an old plugin in place
+$(PLUGIN): $(SRCS) $(wildcard *.h $(dir $(lastword $(MAKEFILE_LIST)))../common/*.h)
 	$(CC) $(CFLAGS) -shared -o $@ $(SRCS) $(LDLIBS)
 
 check: $(PLUGIN)
+	GST_PLUGIN_PATH=$(CURDIR) gst-inspect-1.0 --exists $(ELEMENT)
 	GST_PLUGIN_PATH=$(CURDIR) gst-inspect-1.0 $(ELEMENT) | head -n 30
 
 install: $(PLUGIN)

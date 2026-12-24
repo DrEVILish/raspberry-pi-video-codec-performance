@@ -2,3 +2,5 @@
 *.o
 *.ko
 codecs/cineform/cineform-sdk-aarch64/cineform-sdk/
+common/zero-copy-ffmpeg-decoder/ffmpeg/build/
+common/zero-copy-ffmpeg-decoder/ffmpeg/*.tar.xz*

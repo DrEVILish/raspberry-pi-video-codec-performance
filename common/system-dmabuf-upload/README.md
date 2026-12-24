@@ -24,7 +24,7 @@ Why (Raspberry Pi 4):
 **Details:**
 - Strides are padded to 64 bytes, one buffer per frame with the plane offsets and a `GstVideoMeta`.
 - Buffers are allocated as needed, up to 24 per element, and reused once downstream frees them.
-- The element registers only if `/dev/dma_heap/system` can be opened. The user must be in the `video` group.
+- Without access to `/dev/dma_heap/system` the element stops with an error when started. The user must be in the `video` group.
 
 ## Install and use
 

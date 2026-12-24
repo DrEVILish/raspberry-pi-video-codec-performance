@@ -53,8 +53,8 @@ nothing (that part is optional by design), so keep the `config.txt` clock floor 
 sudo apt install build-essential bc flex bison libssl-dev linux-headers-rpi-v8   # Pi 4, 64-bit kernel
 ls /lib/modules/$(uname -r)/build                                               # must exist
 
-# 2. Only the driver sources from the Raspberry Pi kernel tree for your branch (6.18 here)
-git clone --depth 1 --filter=blob:none --sparse -b rpi-6.18.y https://github.com/raspberrypi/linux.git rpi-linux
+# 2. Only the driver sources from the Raspberry Pi kernel tree for the running kernel's branch
+git clone --depth 1 --filter=blob:none --sparse -b rpi-$(uname -r | cut -d. -f1,2).y https://github.com/raspberrypi/linux.git rpi-linux
 cd rpi-linux
 git sparse-checkout set drivers/staging/vc04_services
 
@@ -62,7 +62,7 @@ git sparse-checkout set drivers/staging/vc04_services
 git apply /path/to/raspberry-pi-video-codec-performance/codecs/h264/bcm2835-codec-patches/0003-staging-bcm2835-codec-clocks-start-order-cache-hints.patch
 make -C /lib/modules/$(uname -r)/build M=$PWD/drivers/staging/vc04_services/bcm2835-codec \
      CONFIG_VIDEO_CODEC_BCM2835=m modules
-modinfo drivers/staging/vc04_services/bcm2835-codec/bcm2835-codec.ko | grep vermagic   # must match uname -r
+modinfo drivers/staging/vc04_services/bcm2835-codec/bcm2835-codec.ko | grep vermagic   # must match uname -r (does not prove the source is the right version)
 ```
 
 4. Load it. **Stop everything that uses the codecs first**: media players, a desktop compositor using `/dev/video*`,
@@ -74,17 +74,16 @@ sudo insmod drivers/staging/vc04_services/bcm2835-codec/bcm2835-codec.ko
 dmesg | tail                                   # look for bcm2835-codec probe messages
 ```
 
-5. To keep it across reboots, copy it over the distribution's module and refresh dependencies. Keep a backup;
-   a kernel update replaces it.
+5. To keep it across reboots, install it in `updates/`, which is preferred over the distribution's module. That one
+   stays in place. After a kernel update, build it again.
 
 ```sh
-M=/lib/modules/$(uname -r)/kernel/drivers/staging/vc04_services/bcm2835-codec
-sudo cp $M/bcm2835-codec.ko.xz $M/bcm2835-codec.ko.xz.orig     # the name may be .ko or .ko.xz
-sudo cp drivers/staging/vc04_services/bcm2835-codec/bcm2835-codec.ko $M/ && sudo rm -f $M/bcm2835-codec.ko.xz
+sudo install -D -m 644 drivers/staging/vc04_services/bcm2835-codec/bcm2835-codec.ko \
+     /lib/modules/$(uname -r)/updates/bcm2835-codec.ko
 sudo depmod -a
 ```
 
-**Undo:** restore the `.orig` file, `sudo depmod -a`, reboot.
+**Undo:** `sudo rm /lib/modules/$(uname -r)/updates/bcm2835-codec.ko && sudo depmod -a`, reboot.
 
 ### Option B: the full kernel (all three patches, clock requests included)
 
@@ -93,17 +92,23 @@ Build a full Raspberry Pi kernel with the three patches applied, following the o
 
 ```sh
 git clone --depth 1 -b rpi-6.18.y https://github.com/raspberrypi/linux.git && cd linux
-git am /path/to/raspberry-pi-video-codec-performance/codecs/h264/bcm2835-codec-patches/*.patch
+git apply /path/to/raspberry-pi-video-codec-performance/codecs/h264/bcm2835-codec-patches/*.patch
 KERNEL=kernel8 make bcm2711_defconfig
 make -j4 Image.gz modules dtbs
 sudo make modules_install
-sudo cp arch/arm64/boot/dts/broadcom/*.dtb /boot/firmware/
-sudo cp arch/arm64/boot/Image.gz /boot/firmware/kernel8-codec.img   # a new name: your old kernel stays bootable
-echo "kernel=kernel8-codec.img" | sudo tee -a /boot/firmware/config.txt
-sudo reboot
+# Its own folder: the old kernel keeps its own device trees and stays bootable
+sudo mkdir -p /boot/firmware/codec/overlays
+sudo cp arch/arm64/boot/dts/broadcom/*.dtb /boot/firmware/codec/
+sudo cp arch/arm64/boot/dts/overlays/*.dtb* arch/arm64/boot/dts/overlays/README /boot/firmware/codec/overlays/
+sudo cp arch/arm64/boot/Image.gz /boot/firmware/codec/kernel8.img
+sudo cp /boot/firmware/cmdline.txt /boot/firmware/codec/
+sudo cp /boot/firmware/config.txt /boot/firmware/tryboot.txt
+printf '\n[all]\nos_prefix=codec/\n' | sudo tee -a /boot/firmware/tryboot.txt
+sudo reboot '0 tryboot'      # one trial boot; the next boot uses the normal config.txt again
 ```
 
-Remove the `kernel=` line from `config.txt` to go back.
+These boot steps follow the firmware documentation and have not been tried on a Pi: use a spare SD card first. To keep
+the kernel, add the last two lines of `tryboot.txt` to `config.txt`. To go back, remove them.
 
 ## How to check
 
@@ -111,7 +116,7 @@ Remove the `kernel=` line from `config.txt` to go back.
 |---|---|
 | Clocks (B only) | remove the `*_freq_min` lines from `config.txt`, keep the governor at `ondemand`, then run `vcgencmd measure_clock h264` during a hardware decode: 500 MHz or more, and 1080p decode at ~90 fps (it was 250 MHz and 54 fps) |
 | Start order | ISP via raw V4L2: STREAMON(OUTPUT) before STREAMON(CAPTURE). The first frame should come back in a few ms, not ~0.5 s |
-| Cache hints | `VIDIOC_REQBUFS` with `V4L2_MEMORY_FLAG_NON_COHERENT` in `flags`: accepted, and CPU reads of the buffers run at cached speed (with `VIDIOC_PREPARE_BUF`/sync as V4L2 requires) |
+| Cache hints | `VIDIOC_REQBUFS` with `V4L2_MEMORY_FLAG_NON_COHERENT` in `flags`: accepted, and CPU reads of the buffers run at cached speed (QBUF/DQBUF do the cache sync; `DMA_BUF_IOCTL_SYNC` does nothing on these buffers) |
 
 ## Other findings, not patched
 
