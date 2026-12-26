@@ -43,6 +43,7 @@ static struct {
   int (*destroy) (void *);
   int (*header3) (void *, const unsigned char *, unsigned long, int *, int *, int *, int *);
   int (*to_yuv_planes) (void *, const unsigned char *, unsigned long, unsigned char **, int, int *, int, int);
+  int (*err_code) (void *);
 } TJ;
 
 static void
@@ -56,6 +57,7 @@ tj_init_once (void)
       *(void **) &TJ.destroy = dlsym (h, "tjDestroy");
       *(void **) &TJ.header3 = dlsym (h, "tjDecompressHeader3");
       *(void **) &TJ.to_yuv_planes = dlsym (h, "tjDecompressToYUVPlanes");
+      *(void **) &TJ.err_code = dlsym (h, "tjGetErrorCode");
       ok = TJ.init_dec && TJ.destroy && TJ.header3 && TJ.to_yuv_planes;
     }
     TJ.loaded = ok;
@@ -163,48 +165,14 @@ acquire_tj_buffer (CutepiMjpegDec * self, GstVideoFormat fmt, gint w, gint h,
   g_mutex_lock (&self->pool_lock);
   if (!self->pool || self->pool_fmt != fmt || self->pool_w != w || self->pool_h != h) {
     gst_clear_object (&self->pool);     /* not shut down: another worker may be about to take a buffer from it */
-    gsize total = 0;
-    if (fmt == GST_VIDEO_FORMAT_I420) {
-      np = 3;
-      gint yw = GST_ROUND_UP_4 (w);
-      gint uvw = GST_ROUND_UP_4 ((w + 1) / 2);
-      gint yh = GST_ROUND_UP_16 (h);
-      gint uvh = yh / 2;
-      local_str[0] = yw;
-      local_str[1] = local_str[2] = uvw;
-      local_off[0] = 0;
-      local_off[1] = (gsize) yw * yh;
-      local_off[2] = local_off[1] + (gsize) uvw * uvh;
-      total = local_off[2] + (gsize) uvw * uvh;
-    } else if (fmt == GST_VIDEO_FORMAT_Y42B) {
-      np = 3;
-      gint yw = GST_ROUND_UP_4 (w);
-      gint uvw = GST_ROUND_UP_4 ((w + 1) / 2);
-      gint yh = GST_ROUND_UP_8 (h);
-      gint uvh = yh;
-      local_str[0] = yw;
-      local_str[1] = local_str[2] = uvw;
-      local_off[0] = 0;
-      local_off[1] = (gsize) yw * yh;
-      local_off[2] = local_off[1] + (gsize) uvw * uvh;
-      total = local_off[2] + (gsize) uvw * uvh;
-    } else if (fmt == GST_VIDEO_FORMAT_Y444) {
-      np = 3;
-      gint yw = GST_ROUND_UP_4 (w);
-      gint yh = GST_ROUND_UP_8 (h);
-      local_str[0] = local_str[1] = local_str[2] = yw;
-      local_off[0] = 0;
-      local_off[1] = (gsize) yw * yh;
-      local_off[2] = local_off[1] * 2;
-      total = local_off[2] + (gsize) yw * yh;
-    } else { /* GRAY8 */
-      np = 1;
-      gint yw = GST_ROUND_UP_4 (w);
-      gint yh = GST_ROUND_UP_8 (h);
-      local_str[0] = yw;
-      local_off[0] = 0;
-      total = (gsize) yw * yh;
+    GstVideoInfo vi;
+    gst_video_info_set_format (&vi, fmt, (guint) w, (guint) h);
+    np = GST_VIDEO_INFO_N_PLANES (&vi);
+    for (guint i = 0; i < np; i++) {
+      local_str[i] = GST_VIDEO_INFO_PLANE_STRIDE (&vi, i);
+      local_off[i] = GST_VIDEO_INFO_PLANE_OFFSET (&vi, i);
     }
+    gsize total = GST_VIDEO_INFO_SIZE (&vi);
     GstBufferPool *p = gst_buffer_pool_new ();
     GstCaps *caps = gst_caps_new_simple ("video/x-raw", "format", G_TYPE_STRING,
         gst_video_format_to_string (fmt), "width", G_TYPE_INT, w, "height", G_TYPE_INT, h, NULL);
@@ -247,23 +215,62 @@ acquire_tj_buffer (CutepiMjpegDec * self, GstVideoFormat fmt, gint w, gint h,
   return buf;
 }
 
+/* Parse JPEG SOF marker dimensions directly so the 32 MP limit holds even without libturbojpeg or with odd subsampling. */
+static gboolean
+jpeg_sof_size (const guint8 * d, gsize n, int *w, int *h)
+{
+  if (n < 4 || d[0] != 0xFF || d[1] != 0xD8)
+    return FALSE;
+  gsize i = 2;
+  while (i + 4 <= n) {
+    while (i < n && d[i] != 0xFF) i++;
+    while (i < n && d[i] == 0xFF) i++;
+    if (i >= n) return FALSE;
+    guint8 m = d[i++];
+    if (m == 0xD9 || m == 0xDA) return FALSE;
+    if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue;
+    if (i + 2 > n) return FALSE;
+    guint16 seg = GST_READ_UINT16_BE (d + i);
+    if (seg < 2 || i + seg > n) return FALSE;
+    if ((m >= 0xC0 && m <= 0xCF) && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+      if (seg < 7) return FALSE;
+      *h = GST_READ_UINT16_BE (d + i + 3);
+      *w = GST_READ_UINT16_BE (d + i + 5);
+      return *w > 0 && *h > 0;
+    }
+    i += seg;
+  }
+  return FALSE;
+}
+
 static gboolean
 try_decode_turbojpeg (Worker * w, Job * j)
 {
-  if (!TJ.loaded)
-    return FALSE;
-  if (!w->tj) {
-    w->tj = TJ.init_dec ();
-    if (!w->tj)
-      return FALSE;
-  }
   GstMapInfo mi;
   if (!gst_buffer_map (j->in, &mi, GST_MAP_READ))
     return FALSE;
+  int sof_w = 0, sof_h = 0;
+  if (jpeg_sof_size (mi.data, mi.size, &sof_w, &sof_h) && (guint64) sof_w * sof_h > MAX_PIXELS) {
+    j->too_big = TRUE;
+    gst_buffer_unmap (j->in, &mi);
+    return FALSE;
+  }
+  if (!TJ.loaded) {
+    gst_buffer_unmap (j->in, &mi);
+    return FALSE;
+  }
+  if (!w->tj) {
+    w->tj = TJ.init_dec ();
+    if (!w->tj) {
+      gst_buffer_unmap (j->in, &mi);
+      return FALSE;
+    }
+  }
   int width = 0, height = 0, subsamp = -1, cs = -1;
   gboolean ok = TJ.header3 (w->tj, mi.data, (unsigned long) mi.size, &width, &height, &subsamp, &cs) == 0 &&
       width > 0 && height > 0;
-  j->too_big = ok && (guint64) width * height > MAX_PIXELS;
+  if (width > 0 && height > 0 && (guint64) width * height > MAX_PIXELS)
+    j->too_big = TRUE;
   /* two fields in one buffer (Avid, AVI1): jpegdec weaves them */
   gint caps_h = 0;
   if (j->too_big || (j->in_caps && gst_structure_get_int (gst_caps_get_structure (j->in_caps, 0), "height", &caps_h) &&
@@ -310,7 +317,8 @@ try_decode_turbojpeg (Worker * w, Job * j)
   int r = TJ.to_yuv_planes (w->tj, mi.data, (unsigned long) mi.size, planes, width, strides, height, flags);
   gst_buffer_unmap (out_buf, &mo);
   gst_buffer_unmap (j->in, &mi);
-  if (r != 0) {
+  /* TJERR_WARNING == 0: picture was decoded despite minor trailing junk; keep it instead of decoding twice. */
+  if (r != 0 && !(TJ.err_code && TJ.err_code (w->tj) == 0)) {
     gst_buffer_unref (out_buf);
     return FALSE;
   }
@@ -349,6 +357,7 @@ fallback_decode (Worker * w, GstBuffer * jpeg, GstCaps * caps)
       GST_ERROR_OBJECT (w->self, "no jpegdec");
       return NULL;
     }
+    g_object_set (w->jpegdec, "idct-method", g_atomic_int_get (&w->self->accurate_idct) ? 0 : 1, NULL);
     gst_object_ref_sink (w->jpegdec);
     w->src = gst_object_ref_sink (gst_pad_new ("s", GST_PAD_SRC));
     w->sink = gst_object_ref_sink (gst_pad_new ("k", GST_PAD_SINK));
@@ -571,6 +580,11 @@ finish_oldest (CutepiMjpegDec * self)
   if (!self->out_caps || !gst_caps_is_equal (caps, self->out_caps)) {
     GstVideoInfo vi;
     if (!gst_video_info_from_caps (&vi, caps)) {
+      job_free (j);
+      return gst_video_decoder_drop_frame (dec, f);
+    }
+    /* A damaged 4:2:2/4:4:4 frame falls back to jpegdec (I420): drop it instead of flipping the stream's format. */
+    if (self->tj_fmt != GST_VIDEO_FORMAT_UNKNOWN && GST_VIDEO_INFO_FORMAT (&vi) != self->tj_fmt) {
       job_free (j);
       return gst_video_decoder_drop_frame (dec, f);
     }

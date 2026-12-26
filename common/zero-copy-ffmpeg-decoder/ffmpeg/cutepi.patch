@@ -78,6 +78,15 @@
      int bit_depth; // 8, 10, 12 or 0 if not initialized at all.
      int is_444;
      int alpha;
+@@ -118,7 +121,7 @@
+ static int dnxhd_init_vlc(DNXHDContext *ctx, uint32_t cid, int bitdepth)
+ {
+     int ret;
+-    if (cid != ctx->cid) {
++    if (cid != ctx->cid || bitdepth != ctx->bit_depth) {
+         const CIDEntry *cid_table = ff_dnxhd_get_cid_table(cid);
+ 
+         if (!cid_table) {
 @@ -149,6 +152,27 @@
                   ctx->cid_table->run, 1, 1, 0)) < 0)
              goto out;
@@ -593,3 +602,248 @@
  
  #define FF_MEMORY_POISON 0x2a
  
+--- a/libavcodec/jpeg2000dwt.c
++++ b/libavcodec/jpeg2000dwt.c
+@@ -25,6 +25,8 @@
+  * Discrete wavelet transform
+  */
+ 
++#include <string.h>
++
+ #include "libavutil/error.h"
+ #include "libavutil/macros.h"
+ #include "libavutil/mem.h"
+@@ -324,6 +326,69 @@
+         p[2 * i + 1] += (int)(p[2 * i] + p[2 * i + 2]) >> 1;
+ }
+ 
++/* Vertical synthesis of V columns at once, which is the same arithmetic as the 1-D functions above: one column at a time
++ * is a cache miss for every sample. A row of V samples is one cache line. */
++#define V 16
++#define ROW(i) (p + (i) * V)
++#define EACH(expr) do { for (int k = 0; k < V; k++) { expr; } } while (0)
++
++static void ver_sd53(unsigned *restrict p, int i0, int i1)
++{
++    if (i1 <= i0 + 1) {
++        if (i0 == 1)
++            EACH(ROW(1)[k] = (int)ROW(1)[k] >> 1);
++        return;
++    }
++    memcpy(ROW(i0 - 1), ROW(i0 + 1), V * sizeof(*p));
++    memcpy(ROW(i1), ROW(i1 - 2), V * sizeof(*p));
++    memcpy(ROW(i0 - 2), ROW(i0 + 2), V * sizeof(*p));
++    memcpy(ROW(i1 + 1), ROW(i1 - 3), V * sizeof(*p));
++
++    for (int i = (i0 >> 1); i < (i1 >> 1) + 1; i++)
++        EACH(ROW(2 * i)[k] -= (int)(ROW(2 * i - 1)[k] + ROW(2 * i + 1)[k] + 2) >> 2);
++    for (int i = (i0 >> 1); i < (i1 >> 1); i++)
++        EACH(ROW(2 * i + 1)[k] += (int)(ROW(2 * i)[k] + ROW(2 * i + 2)[k]) >> 1);
++}
++
++static void ver_sd97_float(float *restrict p, int i0, int i1)
++{
++    if (i1 <= i0 + 1) {
++        if (i0 == 1)
++            EACH(ROW(1)[k] *= F_LFTG_K/2);
++        else
++            EACH(ROW(0)[k] *= F_LFTG_X);
++        return;
++    }
++    for (int i = 1; i <= 4; i++) {
++        memcpy(ROW(i0 - i), ROW(i0 + i), V * sizeof(*p));
++        memcpy(ROW(i1 + i - 1), ROW(i1 - i - 1), V * sizeof(*p));
++    }
++
++    for (int i = (i0 >> 1) - 1; i < (i1 >> 1) + 2; i++)
++        EACH(ROW(2 * i)[k]     -= F_LFTG_DELTA * (ROW(2 * i - 1)[k] + ROW(2 * i + 1)[k]));
++    for (int i = (i0 >> 1) - 1; i < (i1 >> 1) + 1; i++)
++        EACH(ROW(2 * i + 1)[k] -= F_LFTG_GAMMA * (ROW(2 * i)[k]     + ROW(2 * i + 2)[k]));
++    for (int i = (i0 >> 1); i < (i1 >> 1) + 1; i++)
++        EACH(ROW(2 * i)[k]     += F_LFTG_BETA  * (ROW(2 * i - 1)[k] + ROW(2 * i + 1)[k]));
++    for (int i = (i0 >> 1); i < (i1 >> 1); i++)
++        EACH(ROW(2 * i + 1)[k] += F_LFTG_ALPHA * (ROW(2 * i)[k]     + ROW(2 * i + 2)[k]));
++}
++
++/* All columns of one level. `line` is where row 0 goes, `data` is w samples wide. */
++#define VER_SD(type, sd, line, data)                                                       \
++    for (lp = 0; lp < lh; lp += V) {                                                       \
++        const size_t n = FFMIN(V, lh - lp) * sizeof(*data);                                \
++        type *l = line + mv * V;                                                           \
++        int j = 0;                                                                         \
++        for (int i = mv; i < lv; i += 2, j++)                                              \
++            memcpy(l + i * V, data + (ptrdiff_t)w * j + lp, n);                            \
++        for (int i = 1 - mv; i < lv; i += 2, j++)                                          \
++            memcpy(l + i * V, data + (ptrdiff_t)w * j + lp, n);                            \
++        sd(line, mv, mv + lv);                                                             \
++        for (int i = 0; i < lv; i++)                                                       \
++            memcpy(data + (ptrdiff_t)w * i + lp, l + i * V, n);                            \
++    }
++
+ static void dwt_decode53(DWTContext *s, int *t)
+ {
+     int lev;
+     int w     = s->linelen[s->ndeclevels - 1][0];
++    int h     = s->linelen[s->ndeclevels - 1][1];
+     int32_t *line = s->i_linebuf;
+     line += 3;
++    unsigned *vbuf = av_calloc(h + 6, V * sizeof(*vbuf));
+ 
+     for (lev = 0; lev < s->ndeclevels; lev++) {
+         int lh = s->linelen[lev][0],
+@@ -355,21 +422,26 @@
+                 t[w * lp + i] = l[i];
+         }
+ 
+-        // VER_SD
+-        l = line + mv;
+-        for (lp = 0; lp < lh; lp++) {
+-            int i, j = 0;
+-            // copy with interleaving
+-            for (i = mv; i < lv; i += 2, j++)
+-                l[i] = t[w * j + lp];
+-            for (i = 1 - mv; i < lv; i += 2, j++)
+-                l[i] = t[w * j + lp];
+-
+-            sr_1d53(line, mv, mv + lv);
+-
+-            for (i = 0; i < lv; i++)
+-                t[w * i + lp] = l[i];
++        if (vbuf) {
++            VER_SD(unsigned, ver_sd53, (vbuf + 3 * V), t)
++        } else {
++            // VER_SD
++            l = line + mv;
++            for (lp = 0; lp < lh; lp++) {
++                int i, j = 0;
++                // copy with interleaving
++                for (i = mv; i < lv; i += 2, j++)
++                    l[i] = t[w * j + lp];
++                for (i = 1 - mv; i < lv; i += 2, j++)
++                    l[i] = t[w * j + lp];
++
++                sr_1d53(line, mv, mv + lv);
++
++                for (i = 0; i < lv; i++)
++                    t[w * i + lp] = l[i];
++            }
+         }
+     }
++    av_free(vbuf);
+ }
+ 
+@@ -395,8 +467,10 @@
+ static void dwt_decode97_float(DWTContext *s, float *t)
+ {
+     int lev;
+     int w       = s->linelen[s->ndeclevels - 1][0];
++    int h       = s->linelen[s->ndeclevels - 1][1];
+     float *line = s->f_linebuf;
+     float *data = t;
++    float *vbuf = av_calloc(h + 12, V * sizeof(*vbuf));
+     /* position at index O of line range [0-5,w+5] cf. extend function */
+     line += 5;
+ 
+@@ -432,21 +506,26 @@
+                 data[w * lp + i] = l[i];
+         }
+ 
+-        // VER_SD
+-        l = line + mv;
+-        for (lp = 0; lp < lh; lp++) {
+-            int i, j = 0;
+-            // copy with interleaving
+-            for (i = mv; i < lv; i += 2, j++)
+-                l[i] = data[w * j + lp];
+-            for (i = 1 - mv; i < lv; i += 2, j++)
+-                l[i] = data[w * j + lp];
+-
+-            sr_1d97_float(line, mv, mv + lv);
+-
+-            for (i = 0; i < lv; i++)
+-                data[w * i + lp] = l[i];
++        if (vbuf) {
++            VER_SD(float, ver_sd97_float, (vbuf + 5 * V), data)
++        } else {
++            // VER_SD
++            l = line + mv;
++            for (lp = 0; lp < lh; lp++) {
++                int i, j = 0;
++                // copy with interleaving
++                for (i = mv; i < lv; i += 2, j++)
++                    l[i] = data[w * j + lp];
++                for (i = 1 - mv; i < lv; i += 2, j++)
++                    l[i] = data[w * j + lp];
++
++                sr_1d97_float(line, mv, mv + lv);
++
++                for (i = 0; i < lv; i++)
++                    data[w * i + lp] = l[i];
++            }
+         }
+     }
++    av_free(vbuf);
+ }
+ 
+--- a/libavcodec/simple_idct_template.c
++++ b/libavcodec/simple_idct_template.c
+@@ -111,6 +111,11 @@
++#if BIT_DEPTH == 10 && !defined(EXTRA_SHIFT)
++#define CLIP_ROW(v) av_clip_int16(v)
++#else
++#define CLIP_ROW(v) (v)
++#endif
+ #ifdef EXTRA_SHIFT
+ static inline void FUNC(idctRowCondDC_extrashift)(int16_t *row, int extra_shift)
+ #else
+ static inline void FUNC6(idctRowCondDC)(idctin *row, int extra_shift)
+ #endif
+ {
+@@ -123,9 +128,9 @@
+     if (((AV_RN64A(row) & ~ROW0_MASK) | AV_RN64A(row+4)) == 0) {
+         uint64_t temp;
+         if (DC_SHIFT - extra_shift >= 0) {
+-            temp = (row[0] * (1 << (DC_SHIFT - extra_shift))) & 0xffff;
++            temp = (uint16_t)CLIP_ROW(row[0] * (1 << (DC_SHIFT - extra_shift)));
+         } else {
+-            temp = ((row[0] + (1<<(extra_shift - DC_SHIFT-1))) >> (extra_shift - DC_SHIFT)) & 0xffff;
++            temp = (uint16_t)CLIP_ROW((row[0] + (1<<(extra_shift - DC_SHIFT-1))) >> (extra_shift - DC_SHIFT));
+         }
+         temp += temp * (1 << 16);
+         temp += temp * ((uint64_t) 1 << 32);
+@@ -140,9 +145,9 @@
+           row[1])) {
+         uint32_t temp;
+         if (DC_SHIFT - extra_shift >= 0) {
+-            temp = (row[0] * (1 << (DC_SHIFT - extra_shift))) & 0xffff;
++            temp = (uint16_t)CLIP_ROW(row[0] * (1 << (DC_SHIFT - extra_shift)));
+         } else {
+-            temp = ((row[0] + (1<<(extra_shift - DC_SHIFT-1))) >> (extra_shift - DC_SHIFT)) & 0xffff;
++            temp = (uint16_t)CLIP_ROW((row[0] + (1<<(extra_shift - DC_SHIFT-1))) >> (extra_shift - DC_SHIFT));
+         }
+         temp += temp * (1 << 16);
+         AV_WN32A(row, temp);
+@@ -196,15 +201,16 @@
+         MAC(b3, -W1, row[7]);
+     }
+ 
+-    row[0] = (int)(a0 + b0) >> (ROW_SHIFT + extra_shift);
+-    row[7] = (int)(a0 - b0) >> (ROW_SHIFT + extra_shift);
+-    row[1] = (int)(a1 + b1) >> (ROW_SHIFT + extra_shift);
+-    row[6] = (int)(a1 - b1) >> (ROW_SHIFT + extra_shift);
+-    row[2] = (int)(a2 + b2) >> (ROW_SHIFT + extra_shift);
+-    row[5] = (int)(a2 - b2) >> (ROW_SHIFT + extra_shift);
+-    row[3] = (int)(a3 + b3) >> (ROW_SHIFT + extra_shift);
+-    row[4] = (int)(a3 - b3) >> (ROW_SHIFT + extra_shift);
++    row[0] = CLIP_ROW((int)(a0 + b0) >> (ROW_SHIFT + extra_shift));
++    row[7] = CLIP_ROW((int)(a0 - b0) >> (ROW_SHIFT + extra_shift));
++    row[1] = CLIP_ROW((int)(a1 + b1) >> (ROW_SHIFT + extra_shift));
++    row[6] = CLIP_ROW((int)(a1 - b1) >> (ROW_SHIFT + extra_shift));
++    row[2] = CLIP_ROW((int)(a2 + b2) >> (ROW_SHIFT + extra_shift));
++    row[5] = CLIP_ROW((int)(a2 - b2) >> (ROW_SHIFT + extra_shift));
++    row[3] = CLIP_ROW((int)(a3 + b3) >> (ROW_SHIFT + extra_shift));
++    row[4] = CLIP_ROW((int)(a3 - b3) >> (ROW_SHIFT + extra_shift));
+ }
++#undef CLIP_ROW
+ 
+ #define IDCT_COLS do {                                  \

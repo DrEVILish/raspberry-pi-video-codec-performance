@@ -95,6 +95,14 @@ if ff -c:v mjpeg -q:v 3 -pix_fmt yuvj420p "$TMP/m.mov"; then
     else echo "FAIL  cutepimjpegdec pixels differ from jpegdec"; fail=$((fail+1)); fi
   fi
 fi
+# Non-16-aligned height (like 1080p): raw buffer layout without GstVideoMeta must match jpegdec.
+if ff -vf scale=320:180 -c:v mjpeg -q:v 3 -pix_fmt yuvj420p "$TMP/m180.mov" && gst-inspect-1.0 jpegdec >/dev/null 2>&1; then
+  gst-launch-1.0 -q filesrc location="$TMP/m180.mov" ! qtdemux ! cutepimjpegdec ! video/x-raw,format=I420 ! filesink location="$TMP/m180_c.raw" >/dev/null 2>&1
+  gst-launch-1.0 -q filesrc location="$TMP/m180.mov" ! qtdemux ! jpegdec ! video/x-raw,format=I420 ! filesink location="$TMP/m180_r.raw" >/dev/null 2>&1
+  if [ -s "$TMP/m180_r.raw" ] && cmp -s "$TMP/m180_c.raw" "$TMP/m180_r.raw"; then
+    echo "ok    cutepimjpegdec 320x180 layout equals jpegdec"; pass=$((pass+1))
+  else echo "FAIL  cutepimjpegdec 320x180 layout differs from jpegdec"; fail=$((fail+1)); fi
+fi
 # Two fields in one buffer, as Avid and AVI1 files have them: a picture of both, not the first one.
 if ffmpeg -v error -y -f lavfi -i testsrc2=size=320x120:rate=25 -frames:v 2 -c:v mjpeg -f image2pipe "$TMP/fields.jpg" </dev/null 2>/dev/null; then
   frames "filesrc location=$TMP/fields.jpg blocksize=9999999 ! image/jpeg,parsed=true,framerate=25/1,width=320,height=240,interlace-mode=interleaved ! cutepimjpegdec ! video/x-raw,height=240" 1 "interlaced Motion JPEG, both fields"
@@ -129,6 +137,10 @@ if ffmpeg -v error -y -f lavfi -i "testsrc2=size=322x250:rate=20,format=rgba,geq
   else echo "FAIL  APNG with soft transparency differs from FFmpeg's"; fail=$((fail+1)); fi
 fi
 ff -c:v libwebp -loop 0 "$TMP/a.webp" 2>/dev/null && used "$TMP/a.webp" cutepianimdec "animated WebP"
+# WebP still larger than 4 KB (arrives in several buffers): RIFF size must be updated at EOS.
+if ffmpeg -v error -y -f lavfi -i testsrc2=size=640x480 -frames:v 1 -c:v libwebp -quality 90 "$TMP/still.webp" </dev/null 2>/dev/null; then
+  frames "filesrc location=$TMP/still.webp ! typefind ! cutepianimdec" 1 "WebP still (>4 KB)"
+fi
 # Animated AVIF (I420, compared with FFmpeg) and a lossless JPEG XL picture. In the AVIF, track 0 is the still cover.
 for k in "avif 1 I420 yuv420p libaom-av1 -cpu-used 8 -frames:v 10" "jxl 0 RGBA rgba libjxl -distance 0 -frames:v 1"; do
   set -- $k; e=$1 track=$2 gf=$3 pf=$4 c=$5; shift 5
@@ -156,6 +168,7 @@ if [ "$FFDEC_BUILT" -eq 1 ]; then
   ffdec cutepivp9dec "VP9 in WebM" vp9.webm -c:v libvpx-vp9 -deadline realtime -cpu-used 8
   ffdec cutepimpeg2dec "MPEG-2 with B-frames in MKV" m2.mkv -c:v mpeg2video -bf 2 -q:v 4
   ffdec cutepimpeg4dec "MPEG-4 with B-frames in MKV" m4.mkv -c:v mpeg4 -bf 2 -q:v 4
+  ffdec cutepiwmv2dec "WMV 8 in MKV" w.mkv -c:v wmv2 -q:v 4
   gst-inspect-1.0 asfdemux >/dev/null 2>&1 && ffdec cutepiwmv2dec "WMV 8 in ASF" w.wmv -c:v wmv2 -q:v 4
   ffdec cutepidnxhddec "DNxHR in MOV" dn.mov -c:v dnxhd -profile:v dnxhr_hq -pix_fmt yuv422p
   ffdec cutepiproresdec "ProRes HQ in MOV" pr.mov -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le
@@ -169,6 +182,49 @@ if [ "$FFDEC_BUILT" -eq 1 ]; then
   ffdec cutepiffv1dec "FFV1 in MKV" f.mkv -c:v ffv1 -level 3
   ffdec cutepih264dec "H.264 wider than the hardware takes" h.mkv -vf scale=1936:240 -c:v libx264 -preset ultrafast -bf 2 -pix_fmt yuv420p
   ffdec cutepih264dec "H.264 High 10" h10.mkv -c:v libx264 -preset ultrafast -bf 2 -pix_fmt yuv420p10le
+  ffdec cutepidxvdec "Resolume DXV in MOV" dxv.mov -c:v dxv -format dxt1
+  ffdec cutepij2kdec "JPEG 2000 RGB in MOV" j2k.mov -c:v jpeg2000 -pix_fmt rgb24
+  if gst-inspect-1.0 mxfdemux >/dev/null 2>&1 && ff -vf scale=2048:1080 -r 24 -c:v libopenjpeg -profile cinema2k -pix_fmt xyz12le -f mxf "$TMP/dcp.mxf" 2>/dev/null; then
+    used "$TMP/dcp.mxf" cutepij2kdec "Cinema 2K DCP (XYZ12) in MXF"
+    frames "filesrc location=$TMP/dcp.mxf ! mxfdemux ! cutepij2kdec ! video/x-raw,format=RGBA64_LE" 10 "Cinema 2K DCP to 16-bit RGB"
+  fi
+  ffdec cutepiutvideodec "Ut Video in MOV" utv.mov -c:v utvideo
+  ffdec cutepiutvideodec "Ut Video in several slices" utv5.mov -c:v utvideo -slices 5
+  ffdec cutepimagicyuvdec "MagicYUV in MOV" magy.mov -c:v magicyuv
+  ffdec cutepimagicyuvdec "MagicYUV alpha in AVI" magya.avi -c:v magicyuv -pix_fmt gbrap
+  ffdec cutepimagicyuvdec "MagicYUV in MKV" magy.mkv -c:v magicyuv
+  ffdec cutepiutvideodec "Ut Video alpha in MOV" utva.mov -c:v utvideo -pix_fmt gbrap
+  ffdec cutepiffv1dec "FFV1 16-bit alpha in MKV" fa16.mkv -c:v ffv1 -level 3 -pix_fmt yuva422p16le
+  # Storage-order PTS (as in remuxed MKV/MP4/ASF): B-frame decoders must not drop frames.
+  if ffmpeg -v error -y -i "$TMP/h10.mkv" -c copy -bsf:v "setts=pts=N*40:dts=N*40:time_base=1/1000" "$TMP/h10_badpts.mkv" </dev/null 2>/dev/null; then
+    frames "filesrc location=$TMP/h10_badpts.mkv ! matroskademux ! h264parse ! cutepih264dec" 10 "H.264 with storage-order PTS"
+  fi
+  if ffmpeg -v error -y -i "$TMP/m2.mkv" -c copy -bsf:v "setts=pts=N*40:dts=N*40:time_base=1/1000" "$TMP/m2_badpts.mkv" </dev/null 2>/dev/null; then
+    frames "filesrc location=$TMP/m2_badpts.mkv ! matroskademux ! mpegvideoparse ! cutepimpeg2dec" 10 "MPEG-2 with storage-order PTS"
+  fi
+  if ffmpeg -v error -y -i "$TMP/m4.mkv" -c copy -bsf:v "setts=pts=N*40:dts=N*40:time_base=1/1000" "$TMP/m4_badpts.mkv" </dev/null 2>/dev/null; then
+    frames "filesrc location=$TMP/m4_badpts.mkv ! matroskademux ! cutepimpeg4dec" 10 "MPEG-4 with storage-order PTS"
+  fi
+  # HD VP8 tagged BT.709 in WebM: must keep container colorimetry (pure red stays ~255, not ~232).
+  if ffmpeg -v error -y -f lavfi -i "color=red:size=320x240:rate=25,scale=out_color_matrix=bt709,format=yuv420p" -frames:v 2 -c:v libvpx -deadline realtime -colorspace bt709 -color_range tv "$TMP/vp8_709.webm" </dev/null 2>/dev/null; then
+    r_val=$(gst-launch-1.0 -q filesrc location="$TMP/vp8_709.webm" ! matroskademux ! cutepivp8dec ! videoconvert ! video/x-raw,format=RGB ! filesink location=/dev/stdout 2>/dev/null | head -c 1 | od -An -tu1 | tr -d ' ')
+    if [ -n "$r_val" ] && [ "$r_val" -ge 250 ]; then echo "ok    cutepivp8dec keeps WebM BT.709 colorimetry (R=$r_val)"; pass=$((pass+1))
+    else echo "FAIL  cutepivp8dec lost WebM BT.709 colorimetry (R=${r_val:-?})"; fail=$((fail+1)); fi
+  fi
+  # ProRes 4444 in MKV: matroskademux uses format=4444 (not variant=4444), must stay 12-bit.
+  if ffmpeg -v error -y -i "$TMP/p4.mov" -c copy "$TMP/p4.mkv" </dev/null 2>/dev/null; then
+    if gst-launch-1.0 -v filesrc location="$TMP/p4.mkv" ! matroskademux ! cutepiproresdec ! fakesink 2>/dev/null | grep -q "A444_12LE"; then
+      echo "ok    cutepiproresdec keeps 12-bit A444_12LE in MKV"; pass=$((pass+1))
+    else echo "FAIL  cutepiproresdec dropped ProRes 4444 to 10-bit in MKV"; fail=$((fail+1)); fi
+  fi
+  ffdec cutepispeedhqdec "SpeedHQ in MOV" shq.mov -c:v speedhq
+  ffdec cutepidvdec "DV in MOV" dv.mov -vf scale=720:576 -c:v dvvideo -pix_fmt yuv420p
+  ffdec cutepidvdec "DVCPRO HD 720p in MOV" dvhd.mov -vf scale=960:720 -r 50 -c:v dvvideo -pix_fmt yuv422p
+  ffdec cutepihuffyuvdec "HuffYUV in AVI" huff.avi -c:v huffyuv
+  for el in cutepinotchlcdec cutepivc1dec cutepiwmv3dec cutepivvcdec; do
+    if gst-inspect-1.0 --exists "$el" 2>/dev/null; then echo "ok    $el registered"; pass=$((pass+1))
+    else echo "FAIL  $el not registered"; fail=$((fail+1)); fi
+  done
   # Bottom field first, said only by the pictures: the deinterlacer must show them in that order.
   if gst-inspect-1.0 deinterlace >/dev/null 2>&1 && ff -vf setfield=bff -c:v mpeg2video -flags +ildct+ilme -field_order bb -q:v 4 "$TMP/bff.m2v" 2>/dev/null; then
     for e in cutepibob "deinterlace method=linear fields=all mode=interlaced"; do

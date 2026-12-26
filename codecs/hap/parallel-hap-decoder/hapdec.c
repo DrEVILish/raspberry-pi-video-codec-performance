@@ -1085,13 +1085,19 @@ finish_oldest (CutepiHapDec * self)
   if (!j->out_buf) {
     job_free (j);
     GST_WARNING_OBJECT (self, "frame %u could not be decoded", f->system_frame_number);
-    return gst_video_decoder_drop_frame (dec, f);
+    gst_video_decoder_release_frame (dec, f);
+    return GST_FLOW_OK;
   }
   if (self->neg_fmt != j->fmt || self->neg_w != j->w || self->neg_h != j->h) {
     GstVideoFormat vfmt = j->fmt == HAP_FMT_5 ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_RGBx;
     GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, vfmt,
         (guint) j->w, (guint) j->h, self->input_state);
     st->info.interlace_mode = GST_VIDEO_INTERLACE_MODE_PROGRESSIVE;
+    if (st->info.fps_n > 0) {
+      guint limit = self->max_in_flight > 0 ? (guint) self->max_in_flight : 2 * (guint) self->n_active;
+      GstClockTime t = gst_util_uint64_scale ((guint64) limit * GST_SECOND, st->info.fps_d, st->info.fps_n);
+      gst_video_decoder_set_latency (dec, t, t);
+    }
     gst_video_codec_state_unref (st);
     if (!gst_video_decoder_negotiate (dec)) {
       job_free (j);
@@ -1127,9 +1133,10 @@ h_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
   guint limit = self->max_in_flight > 0 ? (guint) self->max_in_flight : 2 * (guint) self->n_active;
   for (;;) {
     g_mutex_lock (&self->lock);
-    gboolean busy = self->pending.length >= limit;
+    Job *head = g_queue_peek_head (&self->pending);
+    gboolean drain = (head && head->done) || self->pending.length >= limit;
     g_mutex_unlock (&self->lock);
-    if (!busy)
+    if (!drain)
       break;
     GstFlowReturn ret = finish_oldest (self);
     if (ret != GST_FLOW_OK) {

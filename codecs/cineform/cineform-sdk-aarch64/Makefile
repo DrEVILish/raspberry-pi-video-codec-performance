@@ -7,7 +7,7 @@ PREFIX ?= /usr/local
 ARCH := $(shell uname -m)
 SRCS := $(wildcard Codec/*.c Codec/*.cpp WarpLib/*.c DecoderSDK/*.cpp ConvertLib/*.cpp EncoderSDK/*.cpp) Common/ThreadMessage.cpp Common/MessageQueue.cpp Common/ThreadPool.cpp
 OBJS := $(patsubst %,obj/%.o,$(SRCS))
-FLAGS := -O3 -fPIC -fsigned-char -I Common -I Codec -I ConvertLib -I WarpLib -I DecoderSDK -I EncoderSDK -D__STDC_LIMIT_MACROS -D_REENTRANT -w -fpermissive
+FLAGS := -O3 -DNDEBUG -fPIC -fsigned-char -I Common -I Codec -I ConvertLib -I WarpLib -I DecoderSDK -I EncoderSDK -D__STDC_LIMIT_MACROS -D_REENTRANT -w -fpermissive
 ifeq ($(ARCH),aarch64)
 FLAGS += -I compat -flax-vector-conversions
 endif

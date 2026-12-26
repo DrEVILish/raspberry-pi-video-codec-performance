@@ -56,6 +56,49 @@
 - **JPEG XL 20×:** **not reached** and no route found. All the time is inside libjxl (one 4K picture is about 0.3 s on four cores); one decoder per picture gave 5-15% on some files and was 2.4× slower on others.
 - **H.264 2160p60 is impossible:** it needs 1.94 million macroblocks/s, and the hardware does about 0.8 million and takes at most 1920 pixels in either direction.
 
+### Ten more formats (26 December 2026)
+
+Measured 26 December 2026 on a Raspberry Pi 4 (4 GB, ARM 2.0 GHz, CuTePi idle), file in RAM, into `fakevideosink sync=false`, with
+`make tuned`. "Stock" is what GStreamer picks on Raspberry Pi OS without this repo (one run); "now" is two runs, except where marked.
+
+| Format | Element | Clip | Stock (fps) | Now (fps) |
+|---|---|---|---|---|
+| Resolume DXV (DXT1) | `cutepidxvdec` | 1080p / 2160p | does not play | 123-127 / 26-29 |
+| Resolume DXV3 (DXT5, alpha) | `cutepidxvdec` | 1080p | does not play | 118-120 |
+| NotchLC | `cutepinotchlcdec` | 1080p, alpha | does not play | 62-68 |
+| Ut Video (MOV only) | `cutepiutvideodec` | 1080p / 2160p | does not play | 184-189 / 44-47 |
+| MagicYUV | `cutepimagicyuvdec` | 1080p / 2160p | does not play | 166-171 / 39 |
+| NewTek SpeedHQ | `cutepispeedhqdec` | 1080p / 2160p | 276 / 82 | 285-318 / 83-87 |
+| HuffYUV | `cutepihuffyuvdec` | 1080p / 2160p | 93 / 25 | 98-107 / 28-30 |
+| DV | `cutepidvdec` | 576p | 635 | 692-709 |
+| DVCPRO HD | `cutepidvdec` | 1440x1080 | 143 | 152-155 |
+| VC-1 | `cutepivc1dec` | 720p60, 13 Mbit/s | 134 | 161 |
+| WMV 9 | `cutepiwmv3dec` | 640x384 | 323 | 429-433 |
+| VVC / H.266 | `cutepivvcdec` | 720p / 1080p / 2160p | 46 / 21 / - | 65 / 30 / 7.9 (one run) |
+| JPEG 2000 (RGB) | `cutepij2kdec` | 1080p / 2160p | 1.5 / - (`openjpegdec`) | 4.1 / 1.1 (one run) |
+| Cinema DCP (12-bit XYZ) | `cutepij2kdec` | 2K / 4K | 1.5 / - (`openjpegdec`) | 3.7 / 1.2 (one run) |
+
+- **2160p60:** only SpeedHQ reaches it. **JPEG 2000 and Cinema DCP are not playable on a Pi 4:** a DCP needs 24 fps.
+  `openjpegdec` uses one thread by default; with `max-threads=4` it reaches 3.1 (2K DCP) and 2.8 (1080p RGB).
+- **Clips:** our own encodes of Big Buck Bunny, except NotchLC, DXV3 (one picture repeated), VC-1 and WMV 9 (samples.ffmpeg.org,
+  fate-suite.ffmpeg.org) and VVC (elecard.com). They are 24 to 60 frames long, except DV (120), VC-1 (300), WMV 9 (506) and VVC (600).
+
+**Limits of the new formats:**
+- **Ut Video in AVI and MKV does not play:** GStreamer's demuxers leave out the picture size. *Interlaced* Ut Video in MOV decodes
+  wrongly, because `qtdemux` drops the flag that says so.
+- **Old DXV files** (`DXDI`) are refused by `qtdemux` in the two samples we have. DXV3 files play.
+- **VVC:** a stream that shows only 1280x720 of a coded 1920x1080 picture fails, in stock `avdec_h266` too.
+- **Cinema DCP** comes out as 16-bit `RGBA64_LE` in Rec.709, with FFmpeg's colour conversion. Encrypted packages do not play.
+- **DV and SpeedHQ:** on ARM, FFmpeg's own rounding differs from x86 by at most 1 step on 0.04% of the values measured. Ours equals the Pi's
+  own FFmpeg.
+
+**Checks:** 37 real samples decode byte for byte like FFmpeg. Of the 6 others, 3 DVCPRO HD files differ only by a crop stored in the file
+(two of them checked with the crop off: equal), 1 is refused by FFmpeg too, 1 is damaged (equal to an unpatched FFmpeg 8.1.4), and the DCP
+is within 0.4 of 65535 on average of the exact formula. 208 damaged files: no crash (two hangs, which `gst-launch-1.0` also has without our
+elements). The smoke test passes 130 of 130 on the PC and 134 of 134 on the Pi 4 (including `cutepisysdmabuf`, WMV 8 in ASF, tuned FFmpeg 8.1.4, and `cutepicfhddec`).
+
+**Tried and dropped (JPEG 2000):** the common case of the bit decoder without a call, and skipping empty 4x4 blocks: no gain.
+
 ### What changed in this round
 
 - **ProRes and DNxHR (`common/zero-copy-ffmpeg-decoder/ffmpeg/cutepi.patch`):** run, level and sign come from one table lookup instead of three bit-stream reads; ProRes puts each slice together in a 4 KB buffer in the cache and copies it out as rows; a NEON shortcut handles flat blocks; FFmpeg's buffers start on a 64-byte cache line. ProRes gained +22 to +52%, DNxHR up to +18% (no gain on easy footage). On the PC the same lookup alone gives ProRes 1.7-1.9×, but the Pi waits for memory.
@@ -203,14 +246,14 @@ This is a prototype only — not integrated into [`cutepianimdec`](codecs/animat
 
 | Item | Status | Notes |
 |---|---|---|
-| [`cutepihapdec`](codecs/hap/parallel-hap-decoder/), [`cutepiqtrledec`](codecs/qtrle/fast-qtrle-decoder/), [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/) (10 elements, including new `cutepih264dec`) | **Implemented** | Tested on a Pi 4 |
+| [`cutepihapdec`](codecs/hap/parallel-hap-decoder/), [`cutepiqtrledec`](codecs/qtrle/fast-qtrle-decoder/), [`common/zero-copy-ffmpeg-decoder/`](common/zero-copy-ffmpeg-decoder/) (21 elements, including new `cutepih264dec`) | **Implemented** | Tested on a Pi 4 |
 | Updated existing plugins (`cutepimjpegdec`, `cutepipngvdec`, `cutepianimdec`, `cutepidav1ddec`, `cutepicfhddec`, `cutepiqtmkvparse`, `cutepibob`, `cutepiyuvpack`, `cutepisysdmabuf`) | **Implemented** | Multi-core/SIMD/streaming and robustness updates, tested on a Pi 4 |
 | `GST_PLUGIN_FEATURE_RANK=avdec_jpeg2000:257` | **Setting only** | No code; unsafe as a blanket default (`rgb48` and 12-bit XYZ fail) |
 | Animated JPEG XL `JxlDecoderSkipFrames` worker pool | **Prototype only** | Not in `cutepianimdec`; on the Pi 4 gave 5-15% on some files and 2.4× slower on others |
 | HAP compressed GPU texture path | **Proposal only** | Not implemented; CPU-side timing only |
 
 **Correctness checks:**
-- [`tools/smoke-test.sh`](tools/smoke-test.sh): **92 of 92 pass** on the PC (with system FFmpeg and again with `make tuned`); on the Pi **94 of 95 passed** (the one failure compared 10-bit DNxHR against Raspberry Pi OS's own FFmpeg, whose rounding differs from every other FFmpeg build; ours equals FFmpeg's reference C code, and the test now skips it there).
+- [`tools/smoke-test.sh`](tools/smoke-test.sh): **130 of 130 pass** on the PC and **134 of 134 pass** on the Pi 4 (with `make tuned`, CineForm SDK `-DNDEBUG`, `/dev/dma_heap/system`, and `asfdemux`); [`tools/ffmpeg-neon-test.c`](tools/ffmpeg-neon-test.c) passes **8 of 8** (0 differences across 1M random blocks per function on ARM64).
 - [`tools/ffmpeg-neon-test.c`](tools/ffmpeg-neon-test.c): the NEON code equals FFmpeg's C on 1 million random blocks per function, on the Pi.
 - ProRes / DNxHR tuned build: pixels identical to the previous build on 14 clips on the Pi.
 - [`tools/restart-test.c`](tools/restart-test.c): stop and play again.

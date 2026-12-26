@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # cutepi*dec (FFmpeg decoders without the extra frame copy) as one GStreamer plugin. See README.md and ../../tools/plugin.mk.
 #   make         uses the system's FFmpeg
-#   make tuned   builds a private, faster FFmpeg (ffmpeg/build.sh, about 5 minutes on a Pi 4) and links it in
+#   make tuned   builds a private, faster FFmpeg (ffmpeg/build.sh, about 6 minutes on a Pi 4) and links it in
 PLUGIN := libgstcutepiffdec.so
 SRCS := ffdec.c
 ELEMENT := cutepivp8dec

@@ -12,6 +12,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
+#include <math.h>
 #include <string.h>
 
 GST_DEBUG_CATEGORY_STATIC (ffdec_debug);
@@ -36,11 +37,39 @@ static const Codec codecs[] = {
 #define H264 "video/x-h264, stream-format=(string){ avc, avc3, byte-stream }, alignment=(string)au, "
   {"cutepih264dec", "H.264", AV_CODEC_ID_H264,
       H264 "width=(int)[1921, MAX]; " H264 "height=(int)[1921, MAX]; "
-      H264 "profile=(string){ high-10, high-10-intra, high-4:2:2, high-4:2:2-intra, high-4:4:4, high-4:4:4-intra, cavlc-4:4:4-intra }", TRUE},
+      H264 "profile=(string){ high-10, progressive-high-10, high-10-intra, high-4:2:2, high-4:2:2-intra, high-4:4:4, high-4:4:4-intra, cavlc-4:4:4-intra }", TRUE},
   {"cutepiwmv2dec", "Windows Media Video 8", AV_CODEC_ID_WMV2, "video/x-wmv, wmvversion=(int)2", FALSE},
   {"cutepidnxhddec", "DNxHD/DNxHR", AV_CODEC_ID_DNXHD, "video/x-dnxhd", FALSE},
   {"cutepiproresdec", "ProRes", AV_CODEC_ID_PRORES, "video/x-prores", FALSE},
   {"cutepiffv1dec", "FFV1", AV_CODEC_ID_FFV1, "video/x-ffv, ffvversion=(int)1", FALSE},
+  {"cutepinotchlcdec", "NotchLC", AV_CODEC_ID_NOTCHLC, "video/x-gst-fourcc-nclc; video/x-gst-fourcc-nlc1", FALSE},
+  {"cutepidxvdec", "Resolume DXV", AV_CODEC_ID_DXV,
+      "video/x-gst-fourcc-DXDI; video/x-gst-fourcc-DXDA; video/x-gst-fourcc-DXD3; video/x-gst-fourcc-DXD5; "
+      "video/x-gst-fourcc-DXD1; video/x-gst-fourcc-DXDY; video/x-gst-fourcc-DXD2", FALSE},
+  {"cutepivc1dec", "VC-1", AV_CODEC_ID_VC1, "video/x-wmv, wmvversion=(int)3, format=(string){ WVC1, WMVA }", TRUE},
+  {"cutepiwmv3dec", "Windows Media Video 9", AV_CODEC_ID_WMV3, "video/x-wmv, wmvversion=(int)3, format=(string)WMV3", TRUE},
+  {"cutepij2kdec", "JPEG 2000 / Cinema DCP", AV_CODEC_ID_JPEG2000, "image/x-j2c; image/x-jpc; image/jp2", FALSE},
+  {"cutepiutvideodec", "Ut Video", AV_CODEC_ID_UTVIDEO,
+      "video/x-gst-fourcc-ULRA; video/x-gst-fourcc-ULRG; video/x-gst-fourcc-ULY0; video/x-gst-fourcc-ULY2; "
+      "video/x-gst-fourcc-ULY4; video/x-gst-fourcc-ULH0; video/x-gst-fourcc-ULH2; video/x-gst-fourcc-ULH4; "
+      "video/x-gst-fourcc-UQY0; video/x-gst-fourcc-UQY2; video/x-gst-fourcc-UQRA; video/x-gst-fourcc-UQRG; "
+      "video/x-gst-fourcc-UMY2; video/x-gst-fourcc-UMH2; video/x-gst-fourcc-UMY4; video/x-gst-fourcc-UMH4; "
+      "video/x-gst-fourcc-UMRA; video/x-gst-fourcc-UMRG", FALSE},     /* not AVI or MKV: GStreamer's demuxers leave out the picture size */
+  {"cutepimagicyuvdec", "MagicYUV", AV_CODEC_ID_MAGICYUV,
+      "video/x-gst-fourcc-MAGY; video/x-gst-fourcc-M8RG; video/x-gst-fourcc-M8RA; video/x-gst-fourcc-M8G0; "
+      "video/x-gst-fourcc-M8Y0; video/x-gst-fourcc-M8Y2; video/x-gst-fourcc-M8Y4; video/x-gst-fourcc-M8YA; "
+      "video/x-gst-fourcc-M0RG; video/x-gst-fourcc-M0RA; video/x-gst-fourcc-M0R0; video/x-gst-fourcc-M0G0; "
+      "video/x-gst-fourcc-M0Y0; video/x-gst-fourcc-M0Y2; video/x-gst-fourcc-M0Y4; video/x-gst-fourcc-M2RA; "
+      "video/x-gst-fourcc-M2RG; "
+      "video/x-unknown, codec-id=(string)V_MS/VFW/FOURCC, fourcc=(string){ MAGY, M8RG, M8RA, M8G0, M8Y0, M8Y2, M8Y4, M8YA, M0RG, M0RA, M0R0, M0G0, M0Y0, M0Y2, M0Y4, M2RA, M2RG }; "
+      "video/x-avi-unknown, fourcc=(int){ 1497841997, 1196570701, 1095907405, 809973837, 811153485, 844707917, 878262349, 1096366157, 1196568653, 1095905357, 810692685, 809971789, 811151437, 844705869, 878260301, 1095905869, 1196569165 }", FALSE},
+  {"cutepispeedhqdec", "NewTek SpeedHQ", AV_CODEC_ID_SPEEDHQ, "video/x-speedhq", FALSE},
+  {"cutepidvdec", "DV / DVCPRO", AV_CODEC_ID_DVVIDEO,
+      "video/x-dv, systemstream=(boolean)false; video/x-gst-fourcc-dvhp; video/x-gst-fourcc-dvhq; video/x-gst-fourcc-dvh1; "
+      "video/x-gst-fourcc-dvh2; video/x-gst-fourcc-dvh3; video/x-gst-fourcc-dvh4; video/x-gst-fourcc-dvh6", FALSE},
+  {"cutepihuffyuvdec", "HuffYUV", AV_CODEC_ID_HUFFYUV, "video/x-huffyuv", FALSE},
+  {"cutepivvcdec", "VVC / H.266", AV_CODEC_ID_VVC,
+      "video/x-h266, stream-format=(string){ vvc1, vvi1, byte-stream }, alignment=(string)au", TRUE},
 };
 
 static const struct { enum AVPixelFormat av; GstVideoFormat gst; } formats[] = {
@@ -62,7 +91,13 @@ static const struct { enum AVPixelFormat av; GstVideoFormat gst; } formats[] = {
   {AV_PIX_FMT_GBRAP, GST_VIDEO_FORMAT_GBRA}, {AV_PIX_FMT_GBRAP10LE, GST_VIDEO_FORMAT_GBRA_10LE},
   {AV_PIX_FMT_GBRAP12LE, GST_VIDEO_FORMAT_GBRA_12LE},
   {AV_PIX_FMT_YUVA420P16LE, GST_VIDEO_FORMAT_A420_16LE}, {AV_PIX_FMT_YUVA422P16LE, GST_VIDEO_FORMAT_A422_16LE},
-  {AV_PIX_FMT_BGR0, GST_VIDEO_FORMAT_BGRx}, {AV_PIX_FMT_BGRA, GST_VIDEO_FORMAT_BGRA},
+  {AV_PIX_FMT_YUYV422, GST_VIDEO_FORMAT_YUY2}, {AV_PIX_FMT_UYVY422, GST_VIDEO_FORMAT_UYVY},
+  {AV_PIX_FMT_RGB24, GST_VIDEO_FORMAT_RGB}, {AV_PIX_FMT_BGR24, GST_VIDEO_FORMAT_BGR},
+  {AV_PIX_FMT_RGBA, GST_VIDEO_FORMAT_RGBA}, {AV_PIX_FMT_BGRA, GST_VIDEO_FORMAT_BGRA},
+  {AV_PIX_FMT_ARGB, GST_VIDEO_FORMAT_ARGB}, {AV_PIX_FMT_ABGR, GST_VIDEO_FORMAT_ABGR},
+  {AV_PIX_FMT_RGB0, GST_VIDEO_FORMAT_RGBx}, {AV_PIX_FMT_BGR0, GST_VIDEO_FORMAT_BGRx},
+  {AV_PIX_FMT_0RGB, GST_VIDEO_FORMAT_xRGB}, {AV_PIX_FMT_0BGR, GST_VIDEO_FORMAT_xBGR},
+  {AV_PIX_FMT_RGBA64LE, GST_VIDEO_FORMAT_RGBA64_LE},
   {AV_PIX_FMT_GRAY8, GST_VIDEO_FORMAT_GRAY8}, {AV_PIX_FMT_GRAY10LE, GST_VIDEO_FORMAT_GRAY10_LE16},
   {AV_PIX_FMT_GRAY16LE, GST_VIDEO_FORMAT_GRAY16_LE},
 };
@@ -74,7 +109,7 @@ typedef struct {
   AVCodecContext *avctx;
   AVPacket *pkt;
   AVFrame *avf;
-  gint out_w, out_h, out_pixfmt;
+  gint out_w, out_h, out_pixfmt, out_csp;
   gboolean out_interlaced, zero_copy;
   /* Theora: a packet of 0 bytes means "show the last picture again" */
   GQueue repeats;               /* GstVideoCodecFrame, waiting for the pictures before them */
@@ -95,21 +130,80 @@ static void
 close_codec (FfDec * self)
 {
   avcodec_free_context (&self->avctx);
-  self->out_w = self->out_h = self->out_pixfmt = -1;
+  self->out_w = self->out_h = self->out_pixfmt = self->out_csp = -1;
   self->out_interlaced = FALSE;
 }
 
-static int
+static unsigned
 codec_tag (const GstStructure * st)
 {
-  const gchar *v = gst_structure_get_string (st, "variant");
-  if (!gst_structure_has_name (st, "video/x-prores") || !v)
+  const gchar *name = gst_structure_get_name (st);
+  if (gst_structure_has_name (st, "video/x-prores")) {
+    const gchar *v = gst_structure_get_string (st, "variant");
+    if (!v)
+      v = gst_structure_get_string (st, "format");
+    if (!v)
+      return 0;
+    static const struct { const char *variant, *tag; } tags[] = { {"standard", "apcn"}, {"lt", "apcs"}, {"hq", "apch"},
+      {"proxy", "apco"}, {"4444", "ap4h"}, {"4444xq", "ap4x"} };
+    for (guint i = 0; i < G_N_ELEMENTS (tags); i++)
+      if (!strcmp (v, tags[i].variant))
+        return GST_READ_UINT32_LE (tags[i].tag);
     return 0;
-  static const struct { const char *variant, *tag; } tags[] = { {"standard", "apcn"}, {"lt", "apcs"}, {"hq", "apch"},
-    {"proxy", "apco"}, {"4444", "ap4h"}, {"4444xq", "ap4x"} };
-  for (guint i = 0; i < G_N_ELEMENTS (tags); i++)
-    if (!strcmp (v, tags[i].variant))
-      return (int) GST_READ_UINT32_LE (tags[i].tag);
+  }
+  if (gst_structure_has_name (st, "video/x-speedhq")) {
+    const gchar *v = gst_structure_get_string (st, "variant");
+    return v && strlen (v) == 4 ? GST_READ_UINT32_LE (v) : 0;
+  }
+  if (gst_structure_has_name (st, "video/x-wmv")) {
+    const gchar *f = gst_structure_get_string (st, "format");
+    return f && strlen (f) == 4 ? GST_READ_UINT32_LE (f) : 0;
+  }
+  if (g_str_has_prefix (name, "video/x-gst-fourcc-") && strlen (name) == 23)
+    return GST_READ_UINT32_LE (name + 19);
+  gint fcc_int = 0;
+  if (gst_structure_get_int (st, "fourcc", &fcc_int))
+    return (unsigned) (guint32) fcc_int;
+  const gchar *fcc_str = gst_structure_get_string (st, "fourcc");
+  if (fcc_str && strlen (fcc_str) == 4)
+    return GST_READ_UINT32_LE (fcc_str);
+  return 0;
+}
+
+/* GStreamer's demuxers do not pass on Ut Video's setup data. All it holds that matters is the number of slices, and only
+ * the right number makes the sizes in a picture add up to the packet's size. Returns the size of `out` in use, 0: none fits.
+ * shortcut: the interlaced flag is only in the setup data, so such files need a demuxer that passes it on. */
+static gsize
+utvideo_setup (guint32 tag, const guint8 * d, gsize n, guint8 out[16])
+{
+  const guint planes = tag >> 16 == GST_MAKE_FOURCC ('R', 'A', 0, 0) ? 4 : 3;
+  memset (out, 0, 16);
+  if ((tag & 0xffff) == GST_MAKE_FOURCC ('U', 'Q', 0, 0))
+    return 8;                   /* the slices are in every picture */
+  if ((tag & 0xffff) == GST_MAKE_FOURCC ('U', 'M', 0, 0)) {
+    guint64 table = n < 12 ? 0 : 12 + (guint64) GST_READ_UINT32_LE (d + 4);     /* then two sizes for each slice */
+    guint64 slices = table && table < n ? (n - table) / (8 * planes) : 0;
+    if (slices < 1 || slices > 256 || table + slices * 8 * planes != n)
+      return 0;
+    out[8] = 2;
+    out[9] = (guint8) (slices - 1);
+    return 16;
+  }
+  for (guint slices = 1; slices <= 256; slices++) {
+    guint64 pos = 0;
+    for (guint p = 0; p < planes; p++) {
+      pos += 256 + 4 * slices;
+      if (pos > n)
+        break;
+      pos += GST_READ_UINT32_LE (d + pos - 4);
+    }
+    if (pos + 4 == n) {
+      out[8] = 4;
+      out[12] = 1;
+      out[15] = (guint8) (slices - 1);
+      return 16;
+    }
+  }
   return 0;
 }
 
@@ -134,10 +228,15 @@ open_codec (FfDec * self, const guint8 * extra, gsize size)
   }
   x->width = vi->width;
   x->height = vi->height;
-  x->codec_tag = (unsigned) codec_tag (gst_caps_get_structure (self->input_state->caps, 0));
+  const GstStructure *in_st = gst_caps_get_structure (self->input_state->caps, 0);
+  x->codec_tag = codec_tag (in_st);
+  gint bpp = 0;
+  if (gst_structure_get_int (in_st, "bpp", &bpp) && bpp > 0)
+    x->bits_per_coded_sample = bpp;
   x->thread_count = self->n_threads > 0 ? self->n_threads : CLAMP ((gint) g_get_num_processors (), 1, 16);
   x->max_pixels = 32 << 20;     /* the size comes from the file */
   x->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+  x->flags |= AV_CODEC_FLAG_UNALIGNED;
   int r = avcodec_open2 (x, c, NULL);
   if (r < 0) {
     GST_ELEMENT_ERROR (self, LIBRARY, INIT, ("could not open FFmpeg's %s decoder", CODEC (self)->title), ("%s", av_err2str (r)));
@@ -241,23 +340,57 @@ f_set_format (GstVideoDecoder * dec, GstVideoCodecState * state)
     gst_buffer_unmap (state->codec_data, &mi);
     return ok;
   }
+  if (CODEC (self)->id == AV_CODEC_ID_UTVIDEO) {
+    close_codec (self);         /* opened with what the first packet says */
+    return TRUE;
+  }
   return open_codec (self, NULL, 0);
 }
 
+static gboolean
+is_ycocg (const AVFrame * f)
+{
+  return f->colorspace == AVCOL_SPC_YCOCG &&
+      (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVA420P ||
+       f->format == AV_PIX_FMT_YUV444P || f->format == AV_PIX_FMT_YUVA444P);
+}
+
+static GstVideoFormat
+converted_format (const AVFrame * f)
+{
+  if (f->format == AV_PIX_FMT_RGB48LE || f->format == AV_PIX_FMT_XYZ12LE ||
+      f->format == AV_PIX_FMT_YA16LE || f->format == AV_PIX_FMT_GBRAP16LE)
+    return GST_VIDEO_FORMAT_RGBA64_LE;
+  if (f->format == AV_PIX_FMT_YA8 || is_ycocg (f))
+    return GST_VIDEO_FORMAT_RGBA;
+  return GST_VIDEO_FORMAT_UNKNOWN;
+}
+
 static void
-set_colour (GstVideoInfo * vi, const AVFrame * f)
+set_colour (GstVideoInfo * vi, const AVFrame * f, gboolean has_in_colorimetry)
 {
   GstVideoColorimetry *c = &vi->colorimetry;
-  if (f->color_range == AVCOL_RANGE_JPEG)
+  if (converted_format (f) != GST_VIDEO_FORMAT_UNKNOWN) {
     c->range = GST_VIDEO_COLOR_RANGE_0_255;
-  else if (f->color_range == AVCOL_RANGE_MPEG)
-    c->range = GST_VIDEO_COLOR_RANGE_16_235;
-  if (f->colorspace != AVCOL_SPC_UNSPECIFIED && f->colorspace != AVCOL_SPC_RESERVED)
-    c->matrix = gst_video_color_matrix_from_iso (f->colorspace);
-  if (f->color_trc != AVCOL_TRC_UNSPECIFIED && f->color_trc != AVCOL_TRC_RESERVED)
-    c->transfer = gst_video_transfer_function_from_iso (f->color_trc);
-  if (f->color_primaries != AVCOL_PRI_UNSPECIFIED && f->color_primaries != AVCOL_PRI_RESERVED)
-    c->primaries = gst_video_color_primaries_from_iso (f->color_primaries);
+    c->matrix = GST_VIDEO_COLOR_MATRIX_RGB;
+    return;
+  }
+  if (!has_in_colorimetry) {
+    if (f->color_range == AVCOL_RANGE_JPEG)
+      c->range = GST_VIDEO_COLOR_RANGE_0_255;
+    else if (f->color_range == AVCOL_RANGE_MPEG)
+      c->range = GST_VIDEO_COLOR_RANGE_16_235;
+    if (f->colorspace != AVCOL_SPC_UNSPECIFIED && f->colorspace != AVCOL_SPC_RESERVED) {
+      if (GST_VIDEO_INFO_IS_YUV (vi) && f->colorspace == AVCOL_SPC_RGB)
+        c->matrix = GST_VIDEO_COLOR_MATRIX_BT601;
+      else
+        c->matrix = gst_video_color_matrix_from_iso (f->colorspace);
+    }
+    if (f->color_trc != AVCOL_TRC_UNSPECIFIED && f->color_trc != AVCOL_TRC_RESERVED)
+      c->transfer = gst_video_transfer_function_from_iso (f->color_trc);
+    if (f->color_primaries != AVCOL_PRI_UNSPECIFIED && f->color_primaries != AVCOL_PRI_RESERVED)
+      c->primaries = gst_video_color_primaries_from_iso (f->color_primaries);
+  }
   if (vi->chroma_site == GST_VIDEO_CHROMA_SITE_UNKNOWN) {
     if (f->chroma_location == AVCHROMA_LOC_LEFT)
       vi->chroma_site = GST_VIDEO_CHROMA_SITE_MPEG2;
@@ -274,13 +407,16 @@ negotiate (FfDec * self, const AVFrame * f)
   GstVideoDecoder *dec = GST_VIDEO_DECODER (self);
   /* A stream not declared interlaced that shows an interlaced picture becomes "mixed", with flags on each buffer. */
   gboolean declared = GST_VIDEO_INFO_IS_INTERLACED (&self->input_state->info);
-  gboolean lace = declared || self->out_interlaced || (f->flags & AV_FRAME_FLAG_INTERLACED);
-  if (f->width == self->out_w && f->height == self->out_h && f->format == self->out_pixfmt && lace == self->out_interlaced)
+  gboolean lace = declared || self->out_interlaced ||
+      (CODEC (self)->id != AV_CODEC_ID_VVC && (f->flags & AV_FRAME_FLAG_INTERLACED));
+  if (f->width == self->out_w && f->height == self->out_h && f->format == self->out_pixfmt &&
+      f->colorspace == self->out_csp && lace == self->out_interlaced)
     return TRUE;
-  GstVideoFormat fmt = GST_VIDEO_FORMAT_UNKNOWN;
-  for (guint i = 0; i < G_N_ELEMENTS (formats); i++)
-    if ((int) formats[i].av == f->format)
-      fmt = formats[i].gst;
+  GstVideoFormat fmt = converted_format (f);
+  if (fmt == GST_VIDEO_FORMAT_UNKNOWN)
+    for (guint i = 0; i < G_N_ELEMENTS (formats); i++)
+      if ((int) formats[i].av == f->format)
+        fmt = formats[i].gst;
   if (fmt == GST_VIDEO_FORMAT_UNKNOWN) {
     GST_ELEMENT_ERROR (self, STREAM, FORMAT, ("no GStreamer format for FFmpeg's %s", av_get_pix_fmt_name (f->format)), (NULL));
     return FALSE;
@@ -288,11 +424,11 @@ negotiate (FfDec * self, const AVFrame * f)
   GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, fmt, (guint) f->width, (guint) f->height, self->input_state);
   if (!st)                      /* GStreamer refuses the size */
     return FALSE;
-  set_colour (&st->info, f);
+  const GstStructure *in_st = gst_caps_get_structure (self->input_state->caps, 0);
+  set_colour (&st->info, f, gst_structure_has_field (in_st, "colorimetry"));
   if (lace && !declared)
     st->info.interlace_mode = GST_VIDEO_INTERLACE_MODE_MIXED;
-  if (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0 && !gst_structure_has_field (
-          gst_caps_get_structure (self->input_state->caps, 0), "pixel-aspect-ratio")) {
+  if (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0 && st->info.par_n == st->info.par_d) {
     st->info.par_n = f->sample_aspect_ratio.num;
     st->info.par_d = f->sample_aspect_ratio.den;
   }
@@ -307,6 +443,7 @@ negotiate (FfDec * self, const AVFrame * f)
   self->out_w = f->width;
   self->out_h = f->height;
   self->out_pixfmt = f->format;
+  self->out_csp = f->colorspace;
   self->out_interlaced = lace;
   return TRUE;
 }
@@ -352,6 +489,136 @@ wrap_picture (FfDec * self, const AVFrame * f)
   return b;
 }
 
+/* Cinema DCP: 12-bit CIE XYZ with gamma 2.6, at the top of 16 bits, to Rec.709 RGB with gamma 2.2 (as FFmpeg's swscale). */
+static int32_t xyz_lin[4096];   /* 20 bits: 16 would merge the darkest steps */
+static uint16_t rgb_dark[65536], rgb_gamma[65536];      /* by the low 16 bits (the darkest 1/16), by the high 16 */
+
+static inline uint16_t
+xyz_gamma (int64_t v)
+{
+  v = CLAMP (v, 0, 0xFFFFF);
+  return v < 65536 ? rgb_dark[v] : rgb_gamma[v >> 4];
+}
+
+static void
+init_xyz_luts (void)
+{
+  static gsize once = 0;
+  if (g_once_init_enter (&once)) {
+    for (int i = 0; i < 4096; i++)
+      xyz_lin[i] = (int32_t) lround (pow (i / 4095.0, 2.6) * 0xFFFFF);
+    for (int i = 0; i < 65536; i++) {
+      rgb_dark[i] = (uint16_t) lround (pow (i / (double) 0xFFFFF, 1.0 / 2.2) * 65535.0);
+      rgb_gamma[i] = (uint16_t) lround (pow (i / 65535.0, 1.0 / 2.2) * 65535.0);
+    }
+    g_once_init_leave (&once, 1);
+  }
+}
+
+static void
+convert_rgb48_to_rgba64 (uint8_t * dst, int ds, const uint8_t * src, int ss, int w, int h)
+{
+  for (int y = 0; y < h; y++) {
+    const uint16_t *s = (const uint16_t *) (src + (gsize) y * ss);
+    uint16_t *d = (uint16_t *) (dst + (gsize) y * ds);
+    for (int x = 0; x < w; x++) {
+      d[0] = s[0];
+      d[1] = s[1];
+      d[2] = s[2];
+      d[3] = 0xFFFF;
+      s += 3;
+      d += 4;
+    }
+  }
+}
+
+static void
+convert_xyz12_to_rgba64 (uint8_t * dst, int ds, const uint8_t * src, int ss, int w, int h)
+{
+  init_xyz_luts ();
+  for (int y = 0; y < h; y++) {
+    const uint16_t *s = (const uint16_t *) (src + (gsize) y * ss);
+    uint16_t *d = (uint16_t *) (dst + (gsize) y * ds);
+    for (int x = 0; x < w; x++, s += 3, d += 4) {
+      const int64_t X = xyz_lin[s[0] >> 4], Y = xyz_lin[s[1] >> 4], Z = xyz_lin[s[2] >> 4];
+      /* XYZ to Rec.709, times 16384 */
+      const int64_t r = (53092 * X - 25185 * Y - 8167 * Z + 8192) >> 14;
+      const int64_t g = (-15881 * X + 30737 * Y + 681 * Z + 8192) >> 14;
+      const int64_t b = (912 * X - 3343 * Y + 17322 * Z + 8192) >> 14;
+      d[0] = xyz_gamma (r);
+      d[1] = xyz_gamma (g);
+      d[2] = xyz_gamma (b);
+      d[3] = 0xFFFF;
+    }
+  }
+}
+
+static void
+convert_ya8_to_rgba (uint8_t * dst, int ds, const uint8_t * src, int ss, int w, int h)
+{
+  for (int y = 0; y < h; y++) {
+    const uint8_t *s = src + (gsize) y * ss;
+    uint8_t *d = dst + (gsize) y * ds;
+    for (int x = 0; x < w; x++, s += 2, d += 4) {
+      d[0] = d[1] = d[2] = s[0];
+      d[3] = s[1];
+    }
+  }
+}
+
+static void
+convert_ya16_to_rgba64 (uint8_t * dst, int ds, const uint8_t * src, int ss, int w, int h)
+{
+  for (int y = 0; y < h; y++) {
+    const uint16_t *s = (const uint16_t *) (src + (gsize) y * ss);
+    uint16_t *d = (uint16_t *) (dst + (gsize) y * ds);
+    for (int x = 0; x < w; x++, s += 2, d += 4) {
+      d[0] = d[1] = d[2] = s[0];
+      d[3] = s[1];
+    }
+  }
+}
+
+static void
+convert_gbrap16_to_rgba64 (uint8_t * dst, int ds, const AVFrame * f)
+{
+  for (int y = 0; y < f->height; y++) {
+    const uint16_t *gp = (const uint16_t *) (f->data[0] + (gsize) y * f->linesize[0]);
+    const uint16_t *bp = (const uint16_t *) (f->data[1] + (gsize) y * f->linesize[1]);
+    const uint16_t *rp = (const uint16_t *) (f->data[2] + (gsize) y * f->linesize[2]);
+    const uint16_t *ap = (const uint16_t *) (f->data[3] + (gsize) y * f->linesize[3]);
+    uint16_t *d = (uint16_t *) (dst + (gsize) y * ds);
+    for (int x = 0; x < f->width; x++, d += 4) {
+      d[0] = rp[x];
+      d[1] = gp[x];
+      d[2] = bp[x];
+      d[3] = ap[x];
+    }
+  }
+}
+
+static void
+convert_ycocg_to_rgba (uint8_t * dst, int ds, const AVFrame * f)
+{
+  gboolean sub = f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVA420P;
+  gboolean has_a = f->format == AV_PIX_FMT_YUVA420P || f->format == AV_PIX_FMT_YUVA444P;
+  for (int y = 0; y < f->height; y++) {
+    const uint8_t *yp = f->data[0] + (gsize) y * f->linesize[0];
+    const uint8_t *up = f->data[1] + (gsize) (sub ? y >> 1 : y) * f->linesize[1];
+    const uint8_t *vp = f->data[2] + (gsize) (sub ? y >> 1 : y) * f->linesize[2];
+    const uint8_t *ap = has_a ? f->data[3] + (gsize) y * f->linesize[3] : NULL;
+    uint8_t *d = dst + (gsize) y * ds;
+    for (int x = 0; x < f->width; x++, d += 4) {
+      int cx = sub ? x >> 1 : x;
+      int Y = yp[x], cg = (int) up[cx] - 128, co = (int) vp[cx] - 128, t = Y - cg;
+      d[0] = (uint8_t) CLAMP (t + co, 0, 255);
+      d[1] = (uint8_t) CLAMP (Y + cg, 0, 255);
+      d[2] = (uint8_t) CLAMP (t - co, 0, 255);
+      d[3] = ap ? ap[x] : 255;
+    }
+  }
+}
+
 static GstFlowReturn
 copy_picture (FfDec * self, const AVFrame * f, GstVideoCodecFrame * frame)
 {
@@ -365,13 +632,31 @@ copy_picture (FfDec * self, const AVFrame * f, GstVideoCodecFrame * frame)
   gst_video_codec_state_unref (st);
   if (!ok)
     return GST_FLOW_ERROR;
-  uint8_t *dst[4] = { 0 };
-  int ds[4] = { 0 };
-  for (guint p = 0; p < GST_VIDEO_FRAME_N_PLANES (&vf); p++) {
-    dst[p] = GST_VIDEO_FRAME_PLANE_DATA (&vf, p);
-    ds[p] = GST_VIDEO_FRAME_PLANE_STRIDE (&vf, p);
+  if (f->format == AV_PIX_FMT_RGB48LE) {
+    convert_rgb48_to_rgba64 (GST_VIDEO_FRAME_PLANE_DATA (&vf, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&vf, 0),
+        f->data[0], f->linesize[0], f->width, f->height);
+  } else if (f->format == AV_PIX_FMT_XYZ12LE) {
+    convert_xyz12_to_rgba64 (GST_VIDEO_FRAME_PLANE_DATA (&vf, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&vf, 0),
+        f->data[0], f->linesize[0], f->width, f->height);
+  } else if (f->format == AV_PIX_FMT_YA8) {
+    convert_ya8_to_rgba (GST_VIDEO_FRAME_PLANE_DATA (&vf, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&vf, 0),
+        f->data[0], f->linesize[0], f->width, f->height);
+  } else if (f->format == AV_PIX_FMT_YA16LE) {
+    convert_ya16_to_rgba64 (GST_VIDEO_FRAME_PLANE_DATA (&vf, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&vf, 0),
+        f->data[0], f->linesize[0], f->width, f->height);
+  } else if (f->format == AV_PIX_FMT_GBRAP16LE) {
+    convert_gbrap16_to_rgba64 (GST_VIDEO_FRAME_PLANE_DATA (&vf, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&vf, 0), f);
+  } else if (is_ycocg (f)) {
+    convert_ycocg_to_rgba (GST_VIDEO_FRAME_PLANE_DATA (&vf, 0), GST_VIDEO_FRAME_PLANE_STRIDE (&vf, 0), f);
+  } else {
+    uint8_t *dst[4] = { 0 };
+    int ds[4] = { 0 };
+    for (guint p = 0; p < GST_VIDEO_FRAME_N_PLANES (&vf); p++) {
+      dst[p] = GST_VIDEO_FRAME_PLANE_DATA (&vf, p);
+      ds[p] = GST_VIDEO_FRAME_PLANE_STRIDE (&vf, p);
+    }
+    av_image_copy (dst, ds, (const uint8_t **) f->data, f->linesize, f->format, f->width, f->height);
   }
-  av_image_copy (dst, ds, (const uint8_t **) f->data, f->linesize, f->format, f->width, f->height);
   gst_video_frame_unmap (&vf);
   return GST_FLOW_OK;
 }
@@ -394,18 +679,25 @@ finish_repeats (FfDec * self, guint32 before)
   return ret;
 }
 
-/* Packets without a picture (VP8's hidden reference frames, damaged data) leave their frame behind: let it go once a
- * later picture is out. */
+/* Packets without a picture (VP8's hidden reference frames, AVI N-VOPs, damaged data) leave their frame behind: let it
+ * go once a later picture is out. Compare packet numbers rather than PTS because remuxed/ASF files can store decode-order
+ * PTS or omit PTS altogether. */
 static void
-release_passed (FfDec * self, const GstVideoCodecFrame * out)
+release_passed (FfDec * self, const GstVideoCodecFrame * out, const AVFrame * avf)
 {
   GstVideoDecoder *dec = GST_VIDEO_DECODER (self);
+  enum AVCodecID id = CODEC (self)->id;
+  gboolean mpeg_b = id == AV_CODEC_ID_MPEG2VIDEO || id == AV_CODEC_ID_MPEG4;
+  if (mpeg_b && avf->pict_type == AV_PICTURE_TYPE_B)
+    return;
+  guint32 win = CODEC (self)->reorders && !mpeg_b ? (guint32) (32 + self->avctx->thread_count) : 0;
+  if (out->system_frame_number <= win)
+    return;
+  guint32 cutoff = out->system_frame_number - win;
   GList *all = gst_video_decoder_get_frames (dec);
   for (GList * l = all; l; l = l->next) {
     GstVideoCodecFrame *f = l->data;
-    gboolean passed = CODEC (self)->reorders ? GST_CLOCK_TIME_IS_VALID (f->pts) && GST_CLOCK_TIME_IS_VALID (out->pts)
-        && f->pts < out->pts : f->system_frame_number < out->system_frame_number;
-    if (passed && f != out)
+    if (f != out && f->system_frame_number < cutoff)
       gst_video_decoder_release_frame (dec, f);
     else
       gst_video_codec_frame_unref (f);
@@ -425,8 +717,8 @@ output_picture (FfDec * self)
   if (ret == GST_FLOW_OK && !negotiate (self, f))
     ret = GST_FLOW_NOT_NEGOTIATED;
   if (ret == GST_FLOW_OK) {
-    release_passed (self, frame);
-    if (self->zero_copy)
+    release_passed (self, frame, f);
+    if (self->zero_copy && converted_format (f) == GST_VIDEO_FORMAT_UNKNOWN)
       frame->output_buffer = wrap_picture (self, f);
     if (!frame->output_buffer)
       ret = copy_picture (self, f, frame);
@@ -483,6 +775,22 @@ f_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
     gst_video_decoder_release_frame (dec, frame);
     return self->avctx || self->n_xiph < 3 || open_codec (self, self->xiph->data, self->xiph->len) ? GST_FLOW_OK : GST_FLOW_ERROR;
   }
+  if (!self->avctx && CODEC (self)->id == AV_CODEC_ID_UTVIDEO) {
+    guint8 setup[16];
+    gsize n = utvideo_setup (codec_tag (gst_caps_get_structure (self->input_state->caps, 0)), mi.data, mi.size, setup);
+    if (!n) {
+      gst_buffer_unmap (frame->input_buffer, &mi);
+      gst_video_decoder_release_frame (dec, frame);
+      GstFlowReturn err = GST_FLOW_OK;
+      GST_VIDEO_DECODER_ERROR (self, 1, STREAM, DECODE, ("could not determine Ut Video slice count"), (NULL), err);
+      return err;
+    }
+    if (!open_codec (self, setup, n)) {
+      gst_buffer_unmap (frame->input_buffer, &mi);
+      gst_video_decoder_release_frame (dec, frame);
+      return GST_FLOW_ERROR;
+    }
+  }
   if (!self->avctx || !mi.size) {
     gboolean repeat = self->avctx && CODEC (self)->id == AV_CODEC_ID_THEORA;
     gst_buffer_unmap (frame->input_buffer, &mi);
@@ -499,6 +807,11 @@ f_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
     gst_video_decoder_release_frame (dec, frame);
     return GST_FLOW_ERROR;
   }
+  /* Free the compressed bytes now so damaged streams without a keyframe cannot pile up input memory. */
+  GstBuffer *meta_only = gst_buffer_new ();
+  gst_buffer_copy_into (meta_only, frame->input_buffer, GST_BUFFER_COPY_METADATA, 0, 0);
+  gst_buffer_replace (&frame->input_buffer, meta_only);
+  gst_buffer_unref (meta_only);
   self->pkt->pts = frame->system_frame_number;
   if (GST_VIDEO_CODEC_FRAME_IS_SYNC_POINT (frame))
     self->pkt->flags |= AV_PKT_FLAG_KEY;

@@ -20,5 +20,5 @@ asm=; case "$(uname -m)" in x86_64|i?86) command -v nasm >/dev/null || asm=--dis
 ./configure --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect --disable-debug \
   --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample --enable-pic \
   --optflags="-O3 $cpu" $asm \
-  --enable-decoder=theora,vp8,vp9,mpeg1video,mpeg2video,mpeg4,wmv2,dnxhd,prores,ffv1,h264
+  --enable-decoder=theora,vp8,vp9,mpeg1video,mpeg2video,mpeg4,wmv2,dnxhd,prores,ffv1,h264,notchlc,dxv,vc1,wmv3,jpeg2000,utvideo,magicyuv,speedhq,dvvideo,huffyuv,vvc
 make -j"$(nproc)"

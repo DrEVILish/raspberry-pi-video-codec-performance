@@ -91,7 +91,7 @@ struct _CutepiCfhdDec {
   guint32 coded;                /* coded_size() the decoders are prepared for */
   CFHD_PixelFormat pixfmt;
   GstVideoCodecState *input_state;
-  guint64 rejected;
+  guint64 rejected, decoded;
   /* Fallback for streams the SDK rejects (CineForm written by FFmpeg's encoder: two thirds of a 4:2:2 file's
    * samples): FFmpeg's decoder in a small internal pipeline, used for the rest of the stream from the first
    * rejected sample on. */
@@ -220,20 +220,14 @@ c_release (CutepiCfhdDec * self)
   self->n_active = 0;
 }
 
-static gboolean
-c_start (GstVideoDecoder * dec)
+static void
+acquire_sdk (CutepiCfhdDec * self)
 {
-  CutepiCfhdDec *self = (CutepiCfhdDec *) dec;
-  self->prepared = FALSE;
-  self->fallback = FALSE;
-  self->rejected = 0;
-  self->sdk = FALSE;
-  self->n_active = self->n_workers > 0 ? self->n_workers : (gint) MIN (g_get_num_processors (), MAX_WORKERS);
-  memset (self->workers, 0, sizeof self->workers);
+  g_mutex_lock (&self->lock);
   for (int i = 0, k = 0; i < self->n_active; i++) {
     Worker *w = &self->workers[i];
-    w->self = self;
-    w->fast = g_new0 (cf_dec, 1);
+    if (w->lib)
+      continue;
     g_mutex_lock (&lib_lock);
     while (k < nlibs && lib_used[k])
       k++;
@@ -243,14 +237,33 @@ c_start (GstVideoDecoder * dec)
       w->lib = &libs[k];
     }
     g_mutex_unlock (&lib_lock);
+    if (w->lib && (w->lib->open (&w->dec, NULL) || w->lib->md_open (&w->md))) {
+      w->dec = NULL;
+      w->md = NULL;
+      g_mutex_lock (&lib_lock);
+      lib_used[w->slot] = FALSE;
+      g_mutex_unlock (&lib_lock);
+      w->lib = NULL;
+    }
   }
+  g_mutex_unlock (&self->lock);
+}
+
+static gboolean
+c_start (GstVideoDecoder * dec)
+{
+  CutepiCfhdDec *self = (CutepiCfhdDec *) dec;
+  self->prepared = FALSE;
+  self->fallback = FALSE;
+  self->rejected = 0;
+  self->decoded = 0;
+  self->sdk = FALSE;
+  self->n_active = self->n_workers > 0 ? self->n_workers : (gint) MIN (g_get_num_processors (), MAX_WORKERS);
+  memset (self->workers, 0, sizeof self->workers);
   for (int i = 0; i < self->n_active; i++) {
     Worker *w = &self->workers[i];
-    if (w->lib && (w->lib->open (&w->dec, NULL) || w->lib->md_open (&w->md))) {
-      GST_ELEMENT_ERROR (self, LIBRARY, INIT, ("CineForm decoder could not be opened"), (NULL));
-      c_release (self);
-      return FALSE;
-    }
+    w->self = self;
+    w->fast = g_new0 (cf_dec, 1);
     w->thread = g_thread_new ("cfhd-worker", worker_main, w);
   }
   return TRUE;
@@ -323,12 +336,16 @@ finish_oldest (CutepiCfhdDec * self)
     g_cond_wait (&self->cond, &self->lock);
   g_mutex_unlock (&self->lock);
   gboolean ok = j->ok;
-  if (!ok) {
+  if (ok) {
+    self->decoded++;
+  } else {
     self->rejected++;
-    if (!self->fallback)
-      GST_WARNING_OBJECT (self, "CineForm sample %u rejected by the SDK: FFmpeg's decoder takes the rest of the stream",
-          j->frame->system_frame_number);
-    self->fallback = TRUE;
+    if (!self->decoded) {
+      if (!self->fallback)
+        GST_WARNING_OBJECT (self, "CineForm sample %u rejected by the SDK: FFmpeg's decoder takes the rest of the stream",
+            j->frame->system_frame_number);
+      self->fallback = TRUE;
+    }
     ok = fb_decode (self, j->in.data, j->in.size, &j->vf);
   }
   gst_video_frame_unmap (&j->vf);
@@ -376,6 +393,7 @@ forget (CutepiCfhdDec * self)
   self->sdk = FALSE;
   g_mutex_unlock (&self->lock);
   self->fallback = self->prepared = FALSE;
+  self->decoded = 0;
   return ret;
 }
 
@@ -395,26 +413,35 @@ static gboolean
 prepare (CutepiCfhdDec * self, uint8_t * sample, size_t size)
 {
   GstVideoDecoder *dec = GST_VIDEO_DECODER (self);
-  const gboolean rgba = header_tag (sample, size, 84) == 4;   /* encoded format: RGBA 4:4:4:4 */
+  const guint enc_fmt = header_tag (sample, size, 84);
+  const gboolean rgba = enc_fmt == 4;   /* encoded format: RGBA 4:4:4:4 */
+  const gboolean rgb = enc_fmt == 3;    /* encoded format: RGB 4:4:4 -> SDK converts to BT.709 YUY2 */
   self->coded = coded_size (sample, size);
   self->pixfmt = rgba ? CFHD_PIXEL_FORMAT_BGRA : CFHD_PIXEL_FORMAT_YUY2;
   int w = 0, h = 0;
-  for (int i = 0; i < self->n_active && self->workers[i].lib && self->coded; i++) {
-    Worker *wk = &self->workers[i];
-    CFHD_PixelFormat actual;
-    if (wk->lib->prepare (wk->dec, 0, 0, self->pixfmt, CFHD_DECODED_RESOLUTION_FULL, CFHD_DECODING_FLAGS_NONE,
-            sample, size, &w, &h, &actual) || actual != self->pixfmt) {
-      GST_WARNING_OBJECT (self, "the SDK cannot prepare for this stream: FFmpeg's decoder takes it");
-      self->fallback = TRUE;
-      break;
+  gboolean fast_ok = !rgba && self->coded && cf_parse (self->workers[0].fast, sample, size);
+  if (fast_ok) {
+    w = self->workers[0].fast->width;
+    h = self->workers[0].fast->height;
+  } else if (self->coded) {
+    acquire_sdk (self);
+    for (int i = 0; i < self->n_active && self->workers[i].lib; i++) {
+      Worker *wk = &self->workers[i];
+      CFHD_PixelFormat actual;
+      if (wk->lib->prepare (wk->dec, 0, 0, self->pixfmt, CFHD_DECODED_RESOLUTION_FULL, CFHD_DECODING_FLAGS_NONE,
+              sample, size, &w, &h, &actual) || actual != self->pixfmt) {
+        GST_WARNING_OBJECT (self, "the SDK cannot prepare for this stream: FFmpeg's decoder takes it");
+        self->fallback = TRUE;
+        break;
+      }
+      unsigned int one = 1;
+      wk->lib->md_init (wk->md, METADATATYPE_ORIGINAL, sample, size);
+      wk->lib->md_set (wk->dec, wk->md, TAG_CPU_MAX, METADATATYPE_UINT32, &one, sizeof one);
     }
-    unsigned int one = 1;
-    wk->lib->md_init (wk->md, METADATATYPE_ORIGINAL, sample, size);
-    wk->lib->md_set (wk->dec, wk->md, TAG_CPU_MAX, METADATATYPE_UINT32, &one, sizeof one);
   }
   if (!self->coded)
     self->fallback = TRUE;
-  if (self->fallback || !self->workers[0].lib) {
+  if (self->fallback || (!fast_ok && !self->workers[0].lib)) {
     const GstVideoInfo *vi = &self->input_state->info;
     w = GST_VIDEO_INFO_WIDTH (vi);
     h = GST_VIDEO_INFO_HEIGHT (vi);
@@ -425,6 +452,15 @@ prepare (CutepiCfhdDec * self, uint8_t * sample, size_t size)
       self->pixfmt == CFHD_PIXEL_FORMAT_BGRA ? GST_VIDEO_FORMAT_BGRA : GST_VIDEO_FORMAT_YUY2, w, h, self->input_state);
   if (!st)                      /* GStreamer refuses the size */
     return FALSE;
+  if (rgb && self->pixfmt == CFHD_PIXEL_FORMAT_YUY2) {
+    st->info.colorimetry.matrix = GST_VIDEO_COLOR_MATRIX_BT709;
+    st->info.colorimetry.range = GST_VIDEO_COLOR_RANGE_16_235;
+  }
+  if (st->info.fps_n > 0) {
+    guint lat = self->fallback ? 0 : (guint) (2 * self->n_active);
+    GstClockTime t = gst_util_uint64_scale ((guint64) lat * GST_SECOND, st->info.fps_d, st->info.fps_n);
+    gst_video_decoder_set_latency (dec, t, t);
+  }
   gst_video_codec_state_unref (st);
   GST_INFO_OBJECT (self, "CineForm %dx%d to %s with %d decoders", w, h,
       self->pixfmt == CFHD_PIXEL_FORMAT_BGRA ? "BGRA" : "YUY2", self->n_active);
@@ -467,8 +503,15 @@ c_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
       goto fail;
     }
   }
-  /* Keep up to 2 jobs per decoder in flight so any idle worker can steal the next frame. */
-  while (self->pending.length >= (self->fallback ? 1 : (guint) (2 * self->n_active))) {
+  /* Drain already-completed oldest jobs first, then enforce max in-flight (2 per worker). */
+  for (;;) {
+    g_mutex_lock (&self->lock);
+    Job *head = g_queue_peek_head (&self->pending);
+    guint limit = self->fallback ? 1 : (guint) (2 * self->n_active);
+    gboolean drain = (head && head->done) || self->pending.length >= limit;
+    g_mutex_unlock (&self->lock);
+    if (!drain)
+      break;
     ret = finish_oldest (self);
     if (ret != GST_FLOW_OK && ret != GST_FLOW_FLUSHING)
       goto fail;
@@ -521,7 +564,12 @@ c_flush (GstVideoDecoder * dec)
     gst_video_decoder_release_frame (dec, j->frame);
     g_free (j);
   }
+  self->fallback = FALSE;
+  self->sdk = FALSE;
+  self->prepared = FALSE;
+  self->decoded = 0;
   g_mutex_unlock (&self->lock);
+  fb_stop (self);
   return TRUE;
 }
 

@@ -717,8 +717,13 @@ q_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
     if (n - have > N_PACKETS || (best >= 0 && have < self->canvas[best].serial) || GST_MINI_OBJECT_REFCOUNT_VALUE (b) != 1 ||
         !gst_buffer_is_all_memory_writable (b)) continue;
     gsize bytes = 0;            /* more to replay than one copy would cost? */
-    for (guint64 k = have + 1; k <= n; k++) bytes += gst_buffer_get_size (self->packets[k % N_PACKETS].buf);
-    if (n - have > 1 && bytes > (gsize) w * h * bpp / 2) continue;
+    gboolean missing = FALSE;
+    for (guint64 k = have + 1; k <= n; k++) {
+      GstBuffer *pb = self->packets[k % N_PACKETS].buf;
+      if (!pb) { missing = TRUE; break; }
+      bytes += gst_buffer_get_size (pb);
+    }
+    if (missing || (n - have > 1 && bytes > (gsize) w * h * bpp / 2)) continue;
     best = slot = i;
     from = have;
     out = b;
@@ -768,6 +773,18 @@ q_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
 
   gst_video_frame_unmap (&df);
   gst_buffer_unmap (frame->input_buffer, &im);
+
+  /* Drop old cached packets once their combined size exceeds half a picture (they would never be replayed). */
+  gsize kept = 0, limit = (gsize) w * h * bpp / 2;
+  for (int back = 0; back < N_PACKETS && n >= (guint64) back; back++) {
+    Packet *pk = &self->packets[(n - back) % N_PACKETS];
+    if (!pk->buf) continue;
+    gsize sz = gst_buffer_get_size (pk->buf);
+    if (kept + sz > limit)
+      gst_clear_buffer (&pk->buf);
+    else
+      kept += sz;
+  }
 
   gst_buffer_replace (&self->canvas[slot].buf, out);
   self->canvas[slot].serial = n;

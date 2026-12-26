@@ -202,6 +202,10 @@ p_set_format (GstVideoDecoder * dec, GstVideoCodecState * state)
   GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, GST_VIDEO_FORMAT_RGBA,
       state->info.width, state->info.height, state);
   if (!st) return FALSE;        /* GStreamer refuses the size */
+  if (st->info.fps_n > 0) {
+    GstClockTime t = gst_util_uint64_scale ((guint64) (self->n_active + 2) * GST_SECOND, st->info.fps_d, st->info.fps_n);
+    gst_video_decoder_set_latency (dec, t, t);
+  }
   gst_video_codec_state_unref (st);
   self->negotiated = gst_video_decoder_negotiate (dec);
   return self->negotiated;
@@ -239,13 +243,13 @@ static GstFlowReturn
 p_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
 {
   CutepiPngvDec *self = (CutepiPngvDec *) dec;
-  /* Two frames more than workers in flight: a worker that finishes while the oldest frame is still being decoded
-   * starts the next one instead of waiting. A 2160p frame is 33 MB, so not more than that. */
+  /* Drain completed pictures in order first so live/paced pipelines don't sit on finished frames, then enforce queue cap. */
   for (;;) {
     g_mutex_lock (&self->lock);
-    gboolean busy = self->pending.length >= (guint) self->n_active + 2;
+    Job *head = g_queue_peek_head (&self->pending);
+    gboolean drain = (head && head->done) || self->pending.length >= (guint) self->n_active + 2;
     g_mutex_unlock (&self->lock);
-    if (!busy) break;
+    if (!drain) break;
     GstFlowReturn r = finish_oldest (self);
     if (r != GST_FLOW_OK) {
       gst_video_decoder_release_frame (dec, frame);

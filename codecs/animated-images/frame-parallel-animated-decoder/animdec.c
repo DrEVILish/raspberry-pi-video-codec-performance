@@ -183,7 +183,7 @@ apng_typefind (GstTypeFind * tf, gpointer d)
   const guint8 *p = gst_type_find_peek (tf, 0, 8);
   if (!p || memcmp (p, sig, 8)) return;
   guint64 off = 8;
-  for (int n = 0; n < 64; n++) {
+  while (off < (1u << 20)) {
     const guint8 *c = gst_type_find_peek (tf, off, 8);
     if (!c) return;
     guint32 len = GST_READ_UINT32_BE (c);
@@ -294,7 +294,12 @@ struct _CutepiAnimDec {
   gsize total_bytes;     /* cumulative bytes received from upstream (checked against MAX_FILE) */
   gboolean have_eos;     /* upstream sent EOS */
   gboolean streaming;    /* srcpad task has been started */
-  gboolean stream_err;   /* fatal parse/stream error */
+  guint pushed;          /* frames pushed since start or last seek */
+  gboolean pending_seek; /* seek received before EOS, run once EOS arrives */
+  gdouble p_rate;
+  GstSeekFlags p_flags;
+  GstSeekType p_st, p_et;
+  gint64 p_start, p_stop;
   anim_fmt fmt;
   int w, h;
   guint loops;           /* 0 = forever (informational) */
@@ -324,7 +329,7 @@ struct _CutepiAnimDec {
   frame_info *a_cur;
   GByteArray *a_cur_ba;
   /* WebP parser state */
-  gboolean w_is_anim, w_still_mode;
+  gboolean w_is_anim, w_still_mode, w_prev_clear;
   /* Frames & workers */
   GPtrArray *frames;     /* frame_info * (immutable once appended) */
   GPtrArray *parse_batch;/* reusable sink-thread staging array */
@@ -389,8 +394,6 @@ typedef struct { GstElementClass parent_class; } CutepiAnimDecClass;
 GType cutepi_anim_dec_get_type (void);
 G_DEFINE_TYPE (CutepiAnimDec, cutepi_anim_dec, GST_TYPE_ELEMENT);
 
-static GstStaticPadTemplate sink_tmpl = GST_STATIC_PAD_TEMPLATE ("sink", GST_PAD_SINK, GST_PAD_ALWAYS,
-    GST_STATIC_CAPS ("image/gif; image/webp; video/x-apng; image/avif; image/jxl"));
 static GstStaticPadTemplate src_tmpl = GST_STATIC_PAD_TEMPLATE ("src", GST_PAD_SRC, GST_PAD_ALWAYS,
     GST_STATIC_CAPS ("video/x-raw, format=(string){ RGBA, I420 }, width=(int)[1, 32768], height=(int)[1, 32768], "
         "framerate=(fraction)[0/1, 1000/1]"));
@@ -863,6 +866,16 @@ gif_parse_more (CutepiAnimDec * s, gboolean at_eos, GPtrArray * new_frames)
       g_ptr_array_add (new_frames, f);
       s->frames_parsed++;
     } else {
+      if (new_frames->len > 0) {
+        ((frame_info *) g_ptr_array_index (new_frames, new_frames->len - 1))->dur += f->dur;
+      } else {
+        g_mutex_lock (&s->lock);
+        if (s->frames->len > 0) {
+          ((frame_info *) g_ptr_array_index (s->frames, s->frames->len - 1))->dur += f->dur;
+          s->total_dur += f->dur;
+        }
+        g_mutex_unlock (&s->lock);
+      }
       frame_info_free (f);
     }
     s->g_dispose = 0; s->g_trans = -1; s->g_delay = 0;
@@ -1020,6 +1033,8 @@ webp_parse_more (CutepiAnimDec * s, gboolean at_eos, GPtrArray * new_frames)
 {
   if (s->w_still_mode) {
     if (!at_eos) return;
+    if (s->data->len >= 12)
+      GST_WRITE_UINT32_LE (s->data->data + 4, (guint32) (s->data->len - 8));
     WebPData wd = { s->data->data, s->data->len };
     WebPDemuxer *dm = L.webp_demux (&wd, 0, NULL, WEBP_DEMUX_ABI_VERSION);
     if (!dm) { s->parse_err = TRUE; return; }
@@ -1105,13 +1120,14 @@ webp_parse_more (CutepiAnimDec * s, gboolean at_eos, GPtrArray * new_frames)
       gboolean blend_flag = !(flags & 2);
       const guint8 *pay = body + 16;
       gsize plen = sz - 16;
-      f->blend = blend_flag && webp_payload_has_alpha (pay, plen);
+      f->blend = !s->w_prev_clear && blend_flag && webp_payload_has_alpha (pay, plen);
       if (s->w <= 0 || s->h <= 0 || !frame_fits (s, f) ||
           (guint64) f->sw * f->sh > MAX_PIXELS) {
         frame_info_free (f);
         s->parse_err = TRUE;
         break;
       }
+      s->w_prev_clear = (f->dispose == 1 && f->x == 0 && f->y == 0 && (int) f->w == s->w && (int) f->h == s->h);
       f->payload = g_bytes_new (pay, plen);
       g_ptr_array_add (new_frames, f);
       s->frames_parsed++;
@@ -1301,12 +1317,7 @@ workers_start (CutepiAnimDec * s)
   for (int i = 0; i < MAX_RING; i++) {
     s->ring[i].state = 0; s->ring[i].idx = -1;
   }
-  gsize need_saved = (gsize) s->w * s->h * 4;
-  if (need_saved > s->saved_cap) {
-    s->saved = g_realloc (s->saved, need_saved);
-    s->saved_cap = need_saved;
-  }
-  memset (s->saved, 0, need_saved);
+  /* Allocate s->saved lazily only when a frame uses dispose == 2 (saves 33 MB per 4K WebP/GIF/APNG cue). */
   s->ring_size = CLAMP (s->n_workers + 2, 4, 18) + (s->fmt == FMT_GIF ? N_KEEP : 0);
   s->next_decode = s->next_show = 0;
   s->prev = -1;
@@ -1357,7 +1368,24 @@ workers_reset (CutepiAnimDec * s)
     if (!busy) break;
     g_cond_wait (&s->cond, &s->lock);
   }
-  s->next_decode = s->next_show = 0;
+  int start_idx = 0;
+  GstClockTime start_pts = 0, t = 0;
+  GstClockTime target = s->segment.position;
+  if (GST_CLOCK_TIME_IS_VALID (target) && target > 0) {
+    for (guint k = 0; k < s->frames->len; k++) {
+      const frame_info *fk = g_ptr_array_index (s->frames, k);
+      const frame_info *fp = k > 0 ? g_ptr_array_index (s->frames, k - 1) : NULL;
+      if (t > target) break;
+      if (fk->x == 0 && fk->y == 0 && (int) fk->w == s->w && (int) fk->h == s->h && !fk->blend &&
+          !(fp && fp->dispose == 2)) {
+        start_idx = (int) k;
+        start_pts = t;
+      }
+      t += fk->dur;
+    }
+  }
+  s->next_decode = s->next_show = start_idx;
+  s->pts = start_pts;
   s->prev = -1;
   last_drop (s);
   canvas_drop (s, NULL);
@@ -1742,7 +1770,8 @@ replay (CutepiAnimDec * s, int i)
   return b;
 }
 
-static gboolean
+/* Returns 1 on a decoded picture, 0 at end of stream / quit, -1 on a damaged frame (caller skips it). */
+static int
 table_next_buf (CutepiAnimDec * s, GstBuffer ** out_buf, GstClockTime * dur)
 {
   *out_buf = NULL;
@@ -1750,11 +1779,11 @@ table_next_buf (CutepiAnimDec * s, GstBuffer ** out_buf, GstClockTime * dur)
   int i = s->next_show;
   while (!s->quit && i >= (int) s->frames->len && !s->have_eos)
     g_cond_wait (&s->cond, &s->lock);
-  if (s->quit || i >= (int) s->frames->len) { g_mutex_unlock (&s->lock); return FALSE; }
+  if (s->quit || i >= (int) s->frames->len) { g_mutex_unlock (&s->lock); return 0; }
   slot *sl = &s->ring[i % s->ring_size];
   while (!s->quit && !(sl->idx == i && sl->gen == s->gen && (sl->state == 2 || sl->state == -1)))
     g_cond_wait (&s->cond, &s->lock);
-  if (s->quit) { g_mutex_unlock (&s->lock); return FALSE; }
+  if (s->quit) { g_mutex_unlock (&s->lock); return 0; }
   const frame_info *f = g_ptr_array_index (s->frames, i);
   const frame_info *p = s->prev >= 0 ? g_ptr_array_index (s->frames, s->prev) : NULL;
   g_mutex_unlock (&s->lock);
@@ -1790,6 +1819,14 @@ table_next_buf (CutepiAnimDec * s, GstBuffer ** out_buf, GstClockTime * dur)
     } else {
       ok = FALSE;
       gst_clear_buffer (&sl->buf);
+    }
+  }
+  if (ok && (f->dispose == 2 || (p && p->dispose == 2))) {
+    gsize need_saved = (gsize) s->w * s->h * 4;
+    if (need_saved > s->saved_cap) {
+      s->saved = g_realloc (s->saved, need_saved);
+      s->saved_cap = need_saved;
+      memset (s->saved, 0, need_saved);
     }
   }
   if (ok && !*out_buf && !(*out_buf = replay (s, i)) && s->last &&
@@ -1862,6 +1899,7 @@ table_next_buf (CutepiAnimDec * s, GstBuffer ** out_buf, GstClockTime * dur)
       canvas_drop (s, NULL);
     }
   } else {
+    *dur = f->dur;
     GST_ELEMENT_WARNING (s, STREAM, DECODE, ("frame %d could not be decoded", i), (NULL));
   }
   g_mutex_lock (&s->lock);
@@ -1872,7 +1910,7 @@ table_next_buf (CutepiAnimDec * s, GstBuffer ** out_buf, GstClockTime * dur)
   s->next_show++;
   g_cond_broadcast (&s->cond);
   g_mutex_unlock (&s->lock);
-  return ok;
+  return ok ? 1 : -1;
 }
 
 /* ---- AVIF image sequences (ISOBMFF, faststart streaming + dav1d) ----------------- */
@@ -1939,7 +1977,7 @@ avis_samples (gsize max_file_size, const guint8 * trak, const guint8 * tend, gui
   guint32 si = 0;
   for (guint32 e2 = 0; e2 < nsc && si < n; e2++) {
     guint32 first = GST_READ_UINT32_BE (stsc + 8 + 12 * e2), per = GST_READ_UINT32_BE (stsc + 12 + 12 * e2);
-    if (first < 1) goto fail;
+    if (first < 1 || per < 1) goto fail;
     guint32 last = e2 + 1 < nsc ? GST_READ_UINT32_BE (stsc + 8 + 12 * (e2 + 1)) : nchunks + 1;
     for (guint32 c = first; c < last && c <= nchunks && si < n; c++) {
       guint64 off = wide ? GST_READ_UINT64_BE (stco + 8 + 8 * (c - 1)) : GST_READ_UINT32_BE (stco + 8 + 4 * (c - 1));
@@ -1974,14 +2012,15 @@ avis_open_from_moov (CutepiAnimDec * s, const guint8 * d, gsize dlen, gsize max_
   const guint8 *moov = bmff_find (d, end, p_moov, 1, &mend);
   if (!moov) return FALSE;
   struct { guint32 id, auxl; int w, h; gboolean prem; GArray *samples; } tr[8];
-  int nt = 0;
+  int nt = 0, tried = 0;
   guint32 t; const guint8 *b, *nx;
-  for (const guint8 *p = moov; nt < 8 && bmff_box (p, mend, &t, &b, &nx); p = nx) {
+  for (const guint8 *p = moov; nt < 8 && tried < 16 && bmff_box (p, mend, &t, &b, &nx); p = nx) {
     if (t != GST_READ_UINT32_BE ("trak")) continue;
+    tried++;
     const guint8 *e;
     const char *p_tkhd[] = { "tkhd" }, *p_hdlr[] = { "mdia", "hdlr" }, *p_mdhd[] = { "mdia", "mdhd" };
     const char *p_auxl[] = { "tref", "auxl" }, *p_prem[] = { "tref", "prem" };
-    const guint8 *e1, *e2, *e3;
+    const guint8 *e1 = NULL, *e2 = NULL, *e3 = NULL;
     const guint8 *tkhd = bmff_find (b, nx, p_tkhd, 1, &e1), *hdlr = bmff_find (b, nx, p_hdlr, 2, &e2);
     const guint8 *mdhd = bmff_find (b, nx, p_mdhd, 2, &e3);
     if (!tkhd || !hdlr || !mdhd || e1 - tkhd < 84 || e2 - hdlr < 12 || e3 - mdhd < 24) continue;
@@ -2038,6 +2077,7 @@ avis_open_from_moov (CutepiAnimDec * s, const guint8 * d, gsize dlen, gsize max_
     ds->n_threads = d_threads;
     ds->max_frame_delay = d_delay;
     ds->all_layers = 0;
+    ds->frame_size_limit = MAX_PIXELS;
     if (L.d_open (&s->seq[k].ctx, ds) < 0) return FALSE;
   }
   GstClockTime total = 0;
@@ -2158,7 +2198,12 @@ avis_picture_pair (CutepiAnimDec * s, Dav1dPicture * c, Dav1dPicture * a, gboole
     }
   }
   if (!avis_picture (s, 0, c)) return FALSE;
-  *have_a = avis_picture (s, 1, a);
+  if (!avis_picture (s, 1, a)) {
+    L.d_pic_unref (c);
+    *have_a = FALSE;
+    return FALSE;
+  }
+  *have_a = TRUE;
   return TRUE;
 }
 
@@ -2217,6 +2262,8 @@ avis_next (CutepiAnimDec * s, guint8 * dst, int stride, GstVideoInfo * vi_out, G
   if ((int) c.p.w != s->w || (int) c.p.h != s->h ||
       (s->avis_i420 && (c.p.layout != DAV1D_PIXEL_LAYOUT_I420 || c.p.bpc != 8))) {
     ok = FALSE; /* the caps and the buffer are for the first picture's size and format */
+  } else if (!dst) {
+    /* Seek skip: frame is before target PTS, skip plane copy / YUV->RGB conversion. */
   } else if (s->avis_i420 && vi_out) {
     for (int p = 0; p < 3; p++) {
       int w = p ? (c.p.w + 1) >> 1 : c.p.w;
@@ -2362,6 +2409,7 @@ dec_open_at_eos (CutepiAnimDec * s)
       if (s->avis) return TRUE; /* already opened in faststart */
       if (L.dav1d && !g_getenv ("CUTEPI_ANIMDEC_LIBAVIF") && avis_open_from_moov (s, d, n, n)) {
         avifDecoder *probe = L.avif_create ();
+        if (probe) probe->strictFlags &= ~AVIF_STRICT_PIXI_REQUIRED;
         gboolean ok = probe && L.avif_set_mem (probe, d, n) == AVIF_RESULT_OK && L.avif_parse (probe) == AVIF_RESULT_OK;
         if (ok) { s->w = (int) probe->image->width; s->h = (int) probe->image->height; }
         if (probe) L.avif_destroy (probe);
@@ -2380,6 +2428,7 @@ dec_open_at_eos (CutepiAnimDec * s)
       if (!s->avif) return FALSE;
       s->avif->maxThreads = s->n_workers;
       s->avif->imageSizeLimit = MAX_PIXELS;
+      s->avif->strictFlags &= ~AVIF_STRICT_PIXI_REQUIRED;
       s->avif->ignoreExif = s->avif->ignoreXMP = AVIF_TRUE;
       avifResult r = L.avif_set_mem (s->avif, d, n);
       if (r == AVIF_RESULT_OK) r = L.avif_parse (s->avif);
@@ -2424,6 +2473,7 @@ static gboolean
 dec_reset (CutepiAnimDec * s)
 {
   s->pts = 0;
+  s->pushed = 0;
   switch (s->fmt) {
     case FMT_WEBP: case FMT_APNG: case FMT_GIF: workers_reset (s); return TRUE;
     case FMT_AVIF:
@@ -2586,6 +2636,43 @@ avis_prepare_first (CutepiAnimDec * s)
 }
 
 static void
+push_avif_orientation (CutepiAnimDec * s)
+{
+  if (s->fmt != FMT_AVIF || s->avis || !s->avif || !s->avif->image) return;
+  const avifImage *im = s->avif->image;
+  gboolean has_rot = (im->transformFlags & AVIF_TRANSFORM_IROT) != 0;
+  gboolean has_mir = (im->transformFlags & AVIF_TRANSFORM_IMIR) != 0;
+  if (!has_rot && !has_mir) return;
+  /* irot.angle is anti-clockwise 90 deg steps; GStreamer tags are clockwise. */
+  int cw = has_rot ? ((4 - (im->irot.angle & 3)) & 3) : 0;
+  gboolean flip = FALSE;
+  if (has_mir) {
+    flip = TRUE;
+    if (im->imir.axis == 0) cw = (cw + 2) & 3; /* vertical flip = horizontal flip + 180 */
+  }
+  static const char *const tags[2][4] = {
+    { "rotate-0", "rotate-90", "rotate-180", "rotate-270" },
+    { "flip-rotate-0", "flip-rotate-90", "flip-rotate-180", "flip-rotate-270" }
+  };
+  GstTagList *tl = gst_tag_list_new (GST_TAG_IMAGE_ORIENTATION, tags[flip ? 1 : 0][cw], NULL);
+  gst_pad_push_event (s->srcpad, gst_event_new_tag (tl));
+}
+
+static void
+finish_playback (CutepiAnimDec * s)
+{
+  if (s->pushed == 0 && !s->quit && !GST_PAD_IS_FLUSHING (s->srcpad))
+    GST_ELEMENT_ERROR (s, STREAM, DECODE, ("no valid frames decoded"), ("format %d", s->fmt));
+  if (s->pushed > 0 && (s->segment.flags & GST_SEEK_FLAG_SEGMENT)) {
+    GstClockTime pos = GST_CLOCK_TIME_IS_VALID (s->segment.position) ? s->segment.position : s->pts;
+    gst_element_post_message (GST_ELEMENT (s), gst_message_new_segment_done (GST_OBJECT (s), GST_FORMAT_TIME, pos));
+    gst_pad_push_event (s->srcpad, gst_event_new_segment_done (GST_FORMAT_TIME, pos));
+  } else {
+    gst_pad_push_event (s->srcpad, gst_event_new_eos ());
+  }
+}
+
+static void
 loop (CutepiAnimDec * s)
 {
   if (s->need_caps) {
@@ -2598,12 +2685,22 @@ loop (CutepiAnimDec * s)
     }
     if (s->avis)
       avis_prepare_first (s);
+    if (s->w <= 0 || s->h <= 0) {
+      GST_ELEMENT_ERROR (s, STREAM, DECODE, ("could not determine image size"), ("format %d", s->fmt));
+      gst_pad_push_event (s->srcpad, gst_event_new_eos ());
+      goto pause;
+    }
     push_caps (s);
+    push_avif_orientation (s);
     s->need_caps = FALSE;
   }
   if (s->need_segment) {
     gst_pad_push_event (s->srcpad, gst_event_new_segment (&s->segment));
     s->need_segment = FALSE;
+  }
+  if (GST_CLOCK_TIME_IS_VALID (s->segment.stop) && s->pts >= s->segment.stop) {
+    finish_playback (s);
+    goto pause;
   }
   GstBuffer *b = NULL;
   GstClockTime dur = GST_CLOCK_TIME_NONE;
@@ -2612,8 +2709,14 @@ loop (CutepiAnimDec * s)
   if (is_table) {
     for (;;) {
       b = NULL;
-      ok = table_next_buf (s, &b, &dur);
-      if (!ok) break;
+      int tr = table_next_buf (s, &b, &dur);
+      if (tr == 0) { ok = FALSE; break; }
+      if (tr < 0) {
+        if (GST_CLOCK_TIME_IS_VALID (dur)) s->pts += dur;
+        if (GST_PAD_IS_FLUSHING (s->srcpad)) goto pause;
+        continue;
+      }
+      ok = TRUE;
       if (s->have_eos && s->nframes == 1) dur = GST_CLOCK_TIME_NONE;
       if (GST_CLOCK_TIME_IS_VALID (s->seek_to) && GST_CLOCK_TIME_IS_VALID (dur) && s->pts + dur <= s->seek_to) {
         s->pts += dur;
@@ -2627,7 +2730,8 @@ loop (CutepiAnimDec * s)
     }
     if (!ok) {
       if (b) gst_buffer_unref (b);
-      gst_pad_push_event (s->srcpad, gst_event_new_eos ());
+      if (s->quit || GST_PAD_IS_FLUSHING (s->srcpad)) goto pause;
+      finish_playback (s);
       goto pause;
     }
   } else {
@@ -2652,7 +2756,10 @@ loop (CutepiAnimDec * s)
     int stride = vm ? vm->stride[0] : s->w * 4;
     guint8 *px = m.data + (vm ? vm->offset[0] : 0);
     for (;;) {
-      ok = dec_next (s, px, stride, s->avis_i420 ? &vi_out : NULL, &dur);
+      gboolean skip_avis = s->avis && GST_CLOCK_TIME_IS_VALID (s->seek_to) &&
+          s->avis_shown < s->seq[0].samples->len &&
+          s->pts + g_array_index (s->seq[0].samples, av1_sample, s->avis_shown).dur <= s->seek_to;
+      ok = dec_next (s, skip_avis ? NULL : px, stride, s->avis_i420 ? &vi_out : NULL, &dur);
       if (!ok) break;
       if (GST_CLOCK_TIME_IS_VALID (s->seek_to) && GST_CLOCK_TIME_IS_VALID (dur) && s->pts + dur <= s->seek_to) {
         s->pts += dur;
@@ -2665,14 +2772,22 @@ loop (CutepiAnimDec * s)
     if (!ok && (s->quit || GST_PAD_IS_FLUSHING (s->srcpad))) { gst_buffer_unref (b); goto pause; }
     if (!ok) {
       gst_buffer_unref (b);
-      gst_pad_push_event (s->srcpad, gst_event_new_eos ());
+      finish_playback (s);
       goto pause;
     }
   }
   s->seek_to = GST_CLOCK_TIME_NONE;
+  if (GST_CLOCK_TIME_IS_VALID (s->segment.stop) && s->pts >= s->segment.stop) {
+    gst_buffer_unref (b);
+    finish_playback (s);
+    goto pause;
+  }
+  if (GST_CLOCK_TIME_IS_VALID (s->segment.stop) && GST_CLOCK_TIME_IS_VALID (dur) && s->pts + dur > s->segment.stop)
+    dur = s->segment.stop - s->pts;
   GST_BUFFER_PTS (b) = s->pts;
   GST_BUFFER_DURATION (b) = dur;
   if (GST_CLOCK_TIME_IS_VALID (dur)) s->pts += dur;
+  s->segment.position = s->pts;
   if (is_table) last_keep (s, b);
   GstFlowReturn fr = gst_pad_push (s->srcpad, b);
   if (fr != GST_FLOW_OK) {
@@ -2682,8 +2797,9 @@ loop (CutepiAnimDec * s)
     }
     goto pause;
   }
-  if (!GST_CLOCK_TIME_IS_VALID (dur)) {
-    gst_pad_push_event (s->srcpad, gst_event_new_eos ());
+  s->pushed++;
+  if (!GST_CLOCK_TIME_IS_VALID (dur) || (GST_CLOCK_TIME_IS_VALID (s->segment.stop) && s->pts >= s->segment.stop)) {
+    finish_playback (s);
     goto pause;
   }
   return;
@@ -2826,6 +2942,9 @@ sink_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
   return GST_FLOW_OK;
 }
 
+static gboolean run_seek (CutepiAnimDec * s, gdouble rate, GstSeekFlags flags,
+    GstSeekType st, gint64 start, GstSeekType et, gint64 stop);
+
 static gboolean
 sink_event (GstPad * pad, GstObject * parent, GstEvent * ev)
 {
@@ -2836,8 +2955,11 @@ sink_event (GstPad * pad, GstObject * parent, GstEvent * ev)
       gst_event_parse_caps (ev, &caps);
       GstStructure *st = gst_caps_get_structure (caps, 0);
       const char *name = gst_structure_get_name (st);
-      s->fmt = !strcmp (name, "image/gif") ? FMT_GIF : !strcmp (name, "image/webp") ? FMT_WEBP : !strcmp (name, "video/x-apng") ? FMT_APNG :
-          !strcmp (name, "image/avif") ? FMT_AVIF : !strcmp (name, "image/jxl") ? FMT_JXL : FMT_NONE;
+      s->fmt = !strcmp (name, "image/gif") ? FMT_GIF :
+          !strcmp (name, "image/webp") && L.webp ? FMT_WEBP :
+          !strcmp (name, "video/x-apng") ? FMT_APNG :
+          !strcmp (name, "image/avif") && L.avif ? FMT_AVIF :
+          !strcmp (name, "image/jxl") && L.jxl ? FMT_JXL : FMT_NONE;
       gst_event_unref (ev);
       return s->fmt != FMT_NONE;
     }
@@ -2872,6 +2994,11 @@ sink_event (GstPad * pad, GstObject * parent, GstEvent * ev)
         avis_extract_ready_locked (s);
       }
       gboolean need_open = !s->streaming;
+      gboolean have_dur = GST_CLOCK_TIME_IS_VALID (s->duration);
+      gboolean do_seek = s->pending_seek;
+      gdouble sr = s->p_rate; GstSeekFlags sf = s->p_flags;
+      GstSeekType sst = s->p_st, set = s->p_et; gint64 sstart = s->p_start, sstop = s->p_stop;
+      s->pending_seek = FALSE;
       g_cond_broadcast (&s->cond);
       g_mutex_unlock (&s->lock);
 
@@ -2880,7 +3007,12 @@ sink_event (GstPad * pad, GstObject * parent, GstEvent * ev)
           GST_ELEMENT_ERROR (s, STREAM, DECODE, ("could not decode this image"), ("format %d", s->fmt));
           return FALSE;
         }
+        have_dur = GST_CLOCK_TIME_IS_VALID (s->duration);
       }
+      if (have_dur)
+        gst_element_post_message (GST_ELEMENT (s), gst_message_new_duration_changed (GST_OBJECT (s)));
+      if (do_seek)
+        run_seek (s, sr, sf, sst, sstart, set, sstop);
       return TRUE;
     }
     case GST_EVENT_FLUSH_START:
@@ -2891,6 +3023,26 @@ sink_event (GstPad * pad, GstObject * parent, GstEvent * ev)
     default:
       return gst_pad_event_default (pad, parent, ev);
   }
+}
+
+static gboolean
+run_seek (CutepiAnimDec * s, gdouble rate, GstSeekFlags flags, GstSeekType st, gint64 start, GstSeekType et, gint64 stop)
+{
+  gboolean flush = (flags & GST_SEEK_FLAG_FLUSH) != 0;
+  if (flush) gst_pad_push_event (s->srcpad, gst_event_new_flush_start ());
+  else gst_pad_pause_task (s->srcpad);
+  GST_PAD_STREAM_LOCK (s->srcpad);
+  if (flush) gst_pad_push_event (s->srcpad, gst_event_new_flush_stop (TRUE));
+  gboolean update;
+  gst_segment_do_seek (&s->segment, rate, GST_FORMAT_TIME, flags, st, start, et, stop, &update);
+  if (GST_CLOCK_TIME_IS_VALID (s->duration)) s->segment.duration = s->duration;
+  gboolean ok = dec_reset (s);
+  s->seek_to = s->segment.position > 0 ? s->segment.position : GST_CLOCK_TIME_NONE;
+  if (flush) s->segment.start = s->segment.time = s->segment.position;
+  s->need_segment = TRUE;
+  if (ok) gst_pad_start_task (s->srcpad, (GstTaskFunction) loop, s, NULL);
+  GST_PAD_STREAM_UNLOCK (s->srcpad);
+  return ok;
 }
 
 static gboolean
@@ -2906,22 +3058,16 @@ src_event (GstPad * pad, GstObject * parent, GstEvent * ev)
   gdouble rate; GstFormat fmt; GstSeekFlags flags; GstSeekType st, et; gint64 start, stop;
   gst_event_parse_seek (ev, &rate, &fmt, &flags, &st, &start, &et, &stop);
   gst_event_unref (ev);
-  if (fmt != GST_FORMAT_TIME || rate <= 0 || !s->have_eos) return FALSE;
-  gboolean flush = flags & GST_SEEK_FLAG_FLUSH;
-  if (flush) gst_pad_push_event (s->srcpad, gst_event_new_flush_start ());
-  else gst_pad_pause_task (s->srcpad);
-  GST_PAD_STREAM_LOCK (s->srcpad);
-  if (flush) gst_pad_push_event (s->srcpad, gst_event_new_flush_stop (TRUE));
-  gboolean update;
-  gst_segment_do_seek (&s->segment, rate, fmt, flags, st, start, et, stop, &update);
-  if (GST_CLOCK_TIME_IS_VALID (s->duration)) s->segment.duration = s->duration;
-  gboolean ok = dec_reset (s);
-  s->seek_to = s->segment.position > 0 ? s->segment.position : GST_CLOCK_TIME_NONE;
-  s->segment.start = s->segment.time = s->segment.position;
-  s->need_segment = TRUE;
-  if (ok) gst_pad_start_task (s->srcpad, (GstTaskFunction) loop, s, NULL);
-  GST_PAD_STREAM_UNLOCK (s->srcpad);
-  return ok;
+  if (fmt != GST_FORMAT_TIME || rate <= 0) return FALSE;
+  g_mutex_lock (&s->lock);
+  if (!s->have_eos) {
+    s->pending_seek = TRUE;
+    s->p_rate = rate; s->p_flags = flags; s->p_st = st; s->p_et = et; s->p_start = start; s->p_stop = stop;
+    g_mutex_unlock (&s->lock);
+    return TRUE;
+  }
+  g_mutex_unlock (&s->lock);
+  return run_seek (s, rate, flags, st, start, et, stop);
 }
 
 static gboolean
@@ -2958,7 +3104,8 @@ reset_stream_state (CutepiAnimDec * s)
   s->total_bytes = 0;
   s->have_eos = FALSE;
   s->streaming = FALSE;
-  s->stream_err = FALSE;
+  s->pushed = 0;
+  s->pending_seek = FALSE;
   s->parse_err = FALSE;
   s->parse_done = FALSE;
   s->hdr_done = FALSE;
@@ -2977,6 +3124,7 @@ reset_stream_state (CutepiAnimDec * s)
   g_ptr_array_set_size (s->parse_batch, 0);
   s->w_is_anim = FALSE;
   s->w_still_mode = FALSE;
+  s->w_prev_clear = TRUE;
   s->w = s->h = 0;
   s->loops = 1;
   s->duration = GST_CLOCK_TIME_NONE;
@@ -3038,7 +3186,7 @@ finalize (GObject * o)
 static void
 cutepi_anim_dec_init (CutepiAnimDec * s)
 {
-  s->sinkpad = gst_pad_new_from_static_template (&sink_tmpl, "sink");
+  s->sinkpad = gst_pad_new_from_template (gst_element_class_get_pad_template (GST_ELEMENT_GET_CLASS (s), "sink"), "sink");
   gst_pad_set_chain_function (s->sinkpad, sink_chain);
   gst_pad_set_event_function (s->sinkpad, sink_event);
   gst_element_add_pad (GST_ELEMENT (s), s->sinkpad);
@@ -3067,7 +3215,15 @@ cutepi_anim_dec_class_init (CutepiAnimDecClass * k)
   GstElementClass *ek = GST_ELEMENT_CLASS (k);
   G_OBJECT_CLASS (k)->finalize = finalize;
   ek->change_state = change_state;
-  gst_element_class_add_static_pad_template (ek, &sink_tmpl);
+  load_libs ();
+  GString *sc = g_string_new ("image/gif; video/x-apng");
+  if (L.webp) g_string_append (sc, "; image/webp");
+  if (L.avif) g_string_append (sc, "; image/avif");
+  if (L.jxl) g_string_append (sc, "; image/jxl");
+  GstCaps *sink_caps = gst_caps_from_string (sc->str);
+  g_string_free (sc, TRUE);
+  gst_element_class_add_pad_template (ek, gst_pad_template_new ("sink", GST_PAD_SINK, GST_PAD_ALWAYS, sink_caps));
+  gst_caps_unref (sink_caps);
   gst_element_class_add_static_pad_template (ek, &src_tmpl);
   gst_element_class_set_static_metadata (ek, "CuTePi animated image decoder", "Codec/Decoder/Image",
       "Animated GIF, APNG, WebP, AVIF and JPEG XL (and their stills) to RGBA/I420 at the file's own frame timing",
@@ -3091,36 +3247,6 @@ cutepi_animdec_register (GstPlugin * plugin, int rank)
         gst_static_caps_get (&jxl_caps), NULL, NULL);
   if (!gst_element_register (plugin, "cutepianimdec", rank, cutepi_anim_dec_get_type ())) return 0;
   return have;
-}
-
-int
-cutepi_animdec_webp_reference (const guint8 * data, gsize len, guint8 * out, gsize out_size)
-{
-  void *h = dlopen ("libwebpdemux.so.2", RTLD_NOW | RTLD_LOCAL);
-  WebPAnimDecoder *(*mk) (const WebPData *, const WebPAnimDecoderOptions *, int);
-  int (*opts) (WebPAnimDecoderOptions *, int);
-  int (*info) (const WebPAnimDecoder *, WebPAnimInfo *);
-  int (*next) (WebPAnimDecoder *, uint8_t **, int *);
-  int (*more) (const WebPAnimDecoder *);
-  void (*del) (WebPAnimDecoder *);
-  if (!h || !(*(void **) &mk = dlsym (h, "WebPAnimDecoderNewInternal")) ||
-      !(*(void **) &opts = dlsym (h, "WebPAnimDecoderOptionsInitInternal")) ||
-      !(*(void **) &info = dlsym (h, "WebPAnimDecoderGetInfo")) || !(*(void **) &next = dlsym (h, "WebPAnimDecoderGetNext")) ||
-      !(*(void **) &more = dlsym (h, "WebPAnimDecoderHasMoreFrames")) || !(*(void **) &del = dlsym (h, "WebPAnimDecoderDelete")))
-    return -1;
-  WebPAnimDecoderOptions o;
-  if (!opts (&o, WEBP_DEMUX_ABI_VERSION)) return -1;
-  o.color_mode = MODE_RGBA;
-  WebPData wd = { data, len };
-  WebPAnimDecoder *d = mk (&wd, &o, WEBP_DEMUX_ABI_VERSION);
-  WebPAnimInfo ai;
-  if (!d || !info (d, &ai)) return -1;
-  gsize fs = (gsize) ai.canvas_width * ai.canvas_height * 4;
-  int n = 0;
-  uint8_t *buf; int ts;
-  while (more (d) && next (d, &buf, &ts) && (n + 1) * fs <= out_size) memcpy (out + n++ * fs, buf, fs);
-  del (d);
-  return n;
 }
 
 #ifdef STANDALONE_PLUGIN

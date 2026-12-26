@@ -32,7 +32,6 @@ static struct {
   int (*get_picture) (Dav1dContext *, Dav1dPicture *);
   void (*close) (Dav1dContext **);
   void (*flush) (Dav1dContext *);
-  uint8_t *(*data_create) (Dav1dData *, size_t);
   int (*data_wrap) (Dav1dData *, const uint8_t *, size_t, void (*) (const uint8_t *, void *), void *);
   void (*data_unref) (Dav1dData *);
   void (*picture_unref) (Dav1dPicture *);
@@ -50,6 +49,7 @@ typedef struct {
   GstAllocator parent;
   GMutex lock;
   size_t slab_size;
+  size_t live_bytes;
   GPtrArray *free_slabs;
   guint max_slabs;
 } Dav1dMemAllocator;
@@ -99,6 +99,8 @@ dav1d_mem_free (GstAllocator * a, GstMemory * m)
     gst_memory_unref (m->parent);
   } else if (dm->buf) {
     g_mutex_lock (&da->lock);
+    if (da->live_bytes >= dm->alloc_size)
+      da->live_bytes -= dm->alloc_size;
     if (dm->alloc_size == da->slab_size && da->free_slabs->len < da->max_slabs)
       g_ptr_array_add (da->free_slabs, dm->buf);
     else
@@ -153,9 +155,15 @@ dav1d_mem_allocator_new (guint max_slabs)
 static GstMemory *
 dav1d_mem_alloc (Dav1dMemAllocator * da, size_t size)
 {
+  /* Cap total live picture memory at 1 GB so a tiny 12-bit 4:4:4 file cannot OOM a 4 GB Pi. */
+  const size_t cap = (size_t) 1024 << 20;
   size_t asize = (size + 63) & ~(size_t) 63;
   uint8_t *buf = NULL;
   g_mutex_lock (&da->lock);
+  if (asize > cap || da->live_bytes > cap - asize) {
+    g_mutex_unlock (&da->lock);
+    return NULL;
+  }
   if (da->slab_size != asize) {
     for (guint i = 0; i < da->free_slabs->len; i++)
       free (g_ptr_array_index (da->free_slabs, i));
@@ -164,11 +172,17 @@ dav1d_mem_alloc (Dav1dMemAllocator * da, size_t size)
   }
   if (da->free_slabs->len > 0)
     buf = g_ptr_array_remove_index_fast (da->free_slabs, da->free_slabs->len - 1);
+  da->live_bytes += asize;
   g_mutex_unlock (&da->lock);
   if (!buf) {
     buf = aligned_alloc (64, asize);
-    if (!buf)
+    if (!buf) {
+      g_mutex_lock (&da->lock);
+      if (da->live_bytes >= asize)
+        da->live_bytes -= asize;
+      g_mutex_unlock (&da->lock);
       return NULL;
+    }
   }
   Dav1dMem *dm = g_new0 (Dav1dMem, 1);
   dm->buf = buf;
@@ -183,6 +197,8 @@ typedef struct {
   Dav1dMemAllocator *alloc;
   gint n_threads, max_frame_delay;
   gint out_w, out_h, out_layout, out_bpc;       /* the negotiated output, to renegotiate on change */
+  gint out_mtrx, out_pri, out_trc, out_range;
+  gboolean out_has_hdr;
   GstVideoCodecState *input_state;              /* frame rate and pixel aspect for the output caps */
   gboolean zero_copy;                           /* downstream takes GstVideoMeta: hand out dav1d's own buffers */
   gboolean allow_zero_copy;                     /* property zero-copy (off: always copy, for comparison) */
@@ -286,6 +302,8 @@ d_start (GstVideoDecoder * dec)
     return FALSE;
   }
   self->out_w = self->out_h = self->out_layout = self->out_bpc = -1;
+  self->out_mtrx = self->out_pri = self->out_trc = self->out_range = -1;
+  self->out_has_hdr = FALSE;
   return TRUE;
 }
 
@@ -332,7 +350,8 @@ picture_format (const Dav1dPicture * p)
   if (p->p.layout == DAV1D_PIXEL_LAYOUT_I444 && p->seq_hdr && p->seq_hdr->mtrx == DAV1D_MC_IDENTITY)
     return p->p.bpc == 12 ? GST_VIDEO_FORMAT_GBR_12LE : hi ? GST_VIDEO_FORMAT_GBR_10LE : GST_VIDEO_FORMAT_GBR;
   if (p->p.bpc == 12)
-    return p->p.layout == DAV1D_PIXEL_LAYOUT_I420 ? GST_VIDEO_FORMAT_I420_12LE :
+    return p->p.layout == DAV1D_PIXEL_LAYOUT_I400 ? GST_VIDEO_FORMAT_I420_12LE :
+        p->p.layout == DAV1D_PIXEL_LAYOUT_I420 ? GST_VIDEO_FORMAT_I420_12LE :
         p->p.layout == DAV1D_PIXEL_LAYOUT_I422 ? GST_VIDEO_FORMAT_I422_12LE :
         p->p.layout == DAV1D_PIXEL_LAYOUT_I444 ? GST_VIDEO_FORMAT_Y444_12LE : GST_VIDEO_FORMAT_UNKNOWN;
   switch (p->p.layout) {
@@ -344,21 +363,42 @@ picture_format (const Dav1dPicture * p)
   return GST_VIDEO_FORMAT_UNKNOWN;
 }
 
-/* Colour description from the sequence header, so downstream converts with the right matrix and range. */
+/* Colour and static HDR metadata from the sequence header / picture, so downstream maps brightness and colours right. */
 static void
 set_colorimetry (GstVideoCodecState * st, const Dav1dPicture * p)
 {
   const Dav1dSequenceHeader *sh = p->seq_hdr;
-  if (!sh)
-    return;
-  GstVideoColorimetry *c = &st->info.colorimetry;
-  c->range = sh->color_range ? GST_VIDEO_COLOR_RANGE_0_255 : GST_VIDEO_COLOR_RANGE_16_235;
-  if (sh->mtrx != DAV1D_MC_UNKNOWN)
-    c->matrix = gst_video_color_matrix_from_iso (sh->mtrx);
-  if (sh->trc != DAV1D_TRC_UNKNOWN)
-    c->transfer = gst_video_transfer_function_from_iso (sh->trc);
-  if (sh->pri != DAV1D_COLOR_PRI_UNKNOWN)
-    c->primaries = gst_video_color_primaries_from_iso (sh->pri);
+  if (sh) {
+    GstVideoColorimetry *c = &st->info.colorimetry;
+    c->range = sh->color_range ? GST_VIDEO_COLOR_RANGE_0_255 : GST_VIDEO_COLOR_RANGE_16_235;
+    if (sh->mtrx != DAV1D_MC_UNKNOWN)
+      c->matrix = gst_video_color_matrix_from_iso (sh->mtrx);
+    if (sh->trc != DAV1D_TRC_UNKNOWN)
+      c->transfer = gst_video_transfer_function_from_iso (sh->trc);
+    if (sh->pri != DAV1D_COLOR_PRI_UNKNOWN)
+      c->primaries = gst_video_color_primaries_from_iso (sh->pri);
+  }
+  if (p->mastering_display) {
+    const Dav1dMasteringDisplay *md = p->mastering_display;
+    GstVideoMasteringDisplayInfo *g = g_new0 (GstVideoMasteringDisplayInfo, 1);
+    for (int i = 0; i < 3; i++) {
+      g->display_primaries[i].x = (guint16) (((guint64) md->primaries[i][0] * 50000 + 32768) >> 16);
+      g->display_primaries[i].y = (guint16) (((guint64) md->primaries[i][1] * 50000 + 32768) >> 16);
+    }
+    g->white_point.x = (guint16) (((guint64) md->white_point[0] * 50000 + 32768) >> 16);
+    g->white_point.y = (guint16) (((guint64) md->white_point[1] * 50000 + 32768) >> 16);
+    g->max_display_mastering_luminance = (guint32) (((guint64) md->max_luminance * 10000 + 128) >> 8);
+    g->min_display_mastering_luminance = (guint32) (((guint64) md->min_luminance * 10000 + 8192) >> 14);
+    g_free (st->mastering_display_info);
+    st->mastering_display_info = g;
+  }
+  if (p->content_light) {
+    GstVideoContentLightLevel *cll = g_new0 (GstVideoContentLightLevel, 1);
+    cll->max_content_light_level = p->content_light->max_content_light_level;
+    cll->max_frame_average_light_level = p->content_light->max_frame_average_light_level;
+    g_free (st->content_light_level);
+    st->content_light_level = cll;
+  }
 }
 
 /* Hand one decoded picture to its GstVideoCodecFrame (copying the planes) and finish it. */
@@ -373,19 +413,26 @@ output_picture (CutepiDav1dDec * self, Dav1dPicture * p)
     lib.picture_unref (p);
     return GST_FLOW_OK;
   }
-  if (p->p.w != self->out_w || p->p.h != self->out_h || (int) p->p.layout != self->out_layout || p->p.bpc != self->out_bpc) {
+  const Dav1dSequenceHeader *sh = p->seq_hdr;
+  gint mtrx = sh ? (gint) sh->mtrx : -1, pri = sh ? (gint) sh->pri : -1;
+  gint trc = sh ? (gint) sh->trc : -1, range = sh ? (gint) sh->color_range : -1;
+  gboolean has_hdr = p->mastering_display != NULL || p->content_light != NULL;
+  if (p->p.w != self->out_w || p->p.h != self->out_h || (int) p->p.layout != self->out_layout || p->p.bpc != self->out_bpc ||
+      mtrx != self->out_mtrx || pri != self->out_pri || trc != self->out_trc || range != self->out_range ||
+      (has_hdr && !self->out_has_hdr)) {
     GstVideoFormat fmt = picture_format (p);
     if (fmt == GST_VIDEO_FORMAT_UNKNOWN) {
+      GST_ELEMENT_ERROR (self, STREAM, FORMAT, ("unsupported AV1 layout %d / %d bits", p->p.layout, p->p.bpc), (NULL));
       lib.picture_unref (p);
       gst_video_decoder_release_frame (dec, frame);
-      GST_ELEMENT_ERROR (self, STREAM, FORMAT, ("unsupported AV1 layout %d / %d bits", p->p.layout, p->p.bpc), (NULL));
       return GST_FLOW_ERROR;
     }
     GstVideoCodecState *st = gst_video_decoder_set_output_state (dec, fmt, p->p.w, p->p.h, self->input_state);
     if (st) {
       set_colorimetry (st, p);
       if (st->info.fps_n > 0) {
-        GstClockTime t = gst_util_uint64_scale ((frame_delay (self) - 1) * GST_SECOND, st->info.fps_d, st->info.fps_n);
+        guint d = frame_delay (self);
+        GstClockTime t = gst_util_uint64_scale ((d > 1 ? d : 0) * GST_SECOND, st->info.fps_d, st->info.fps_n);
         gst_video_decoder_set_latency (dec, t, t);
       }
       gst_video_codec_state_unref (st);
@@ -399,8 +446,14 @@ output_picture (CutepiDav1dDec * self, Dav1dPicture * p)
     self->out_h = p->p.h;
     self->out_layout = p->p.layout;
     self->out_bpc = p->p.bpc;
+    self->out_mtrx = mtrx;
+    self->out_pri = pri;
+    self->out_trc = trc;
+    self->out_range = range;
+    self->out_has_hdr = has_hdr;
   }
-  if (self->zero_copy) {
+  gboolean grey12 = p->p.layout == DAV1D_PIXEL_LAYOUT_I400 && p->p.bpc == 12;
+  if (self->zero_copy && !grey12) {
     /* Wrap dav1d's picture: a new buffer holding a reference to its memory, the layout in a GstVideoMeta. */
     GstMemory *m = p->allocator_data;
     GstBuffer *out = gst_buffer_new ();
@@ -452,6 +505,18 @@ output_picture (CutepiDav1dDec * self, Dav1dPicture * p)
     else
       for (int y = 0; y < h; y++)
         memcpy (dst + (size_t) y * dstride, src + y * sstride, row);
+  }
+  if (grey12) {
+    int cw = (p->p.w + 1) >> 1, ch = (p->p.h + 1) >> 1;
+    for (int i = 1; i < 3; i++) {
+      uint8_t *dst = GST_VIDEO_FRAME_PLANE_DATA (&vf, i);
+      int dstride = GST_VIDEO_FRAME_PLANE_STRIDE (&vf, i);
+      for (int y = 0; y < ch; y++) {
+        uint16_t *row = (uint16_t *) (dst + (size_t) y * dstride);
+        for (int x = 0; x < cw; x++)
+          row[x] = 2048;
+      }
+    }
   }
   gst_video_frame_unmap (&vf);
   lib.picture_unref (p);
@@ -514,34 +579,18 @@ d_handle_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
     gst_video_decoder_release_frame (dec, old);
   g_clear_pointer (&old, gst_video_codec_frame_unref);
   Dav1dData d = { 0 };
-  if (lib.data_wrap) {
-    Av1InputWrap *w = g_new (Av1InputWrap, 1);
-    w->buf = gst_buffer_ref (frame->input_buffer);
-    if (!gst_buffer_map (w->buf, &w->mi, GST_MAP_READ)) {
-      gst_buffer_unref (w->buf);
-      g_free (w);
-      gst_video_decoder_release_frame (dec, frame);
-      return GST_FLOW_ERROR;
-    }
-    if (lib.data_wrap (&d, w->mi.data, w->mi.size, free_input_wrap, w) < 0) {
-      free_input_wrap (w->mi.data, w);
-      gst_video_decoder_release_frame (dec, frame);
-      return GST_FLOW_ERROR;
-    }
-  } else {
-    GstMapInfo mi;
-    if (!gst_buffer_map (frame->input_buffer, &mi, GST_MAP_READ)) {
-      gst_video_decoder_release_frame (dec, frame);
-      return GST_FLOW_ERROR;
-    }
-    uint8_t *buf = lib.data_create (&d, mi.size);
-    if (!buf) {
-      gst_buffer_unmap (frame->input_buffer, &mi);
-      gst_video_decoder_release_frame (dec, frame);
-      return GST_FLOW_ERROR;
-    }
-    memcpy (buf, mi.data, mi.size);
-    gst_buffer_unmap (frame->input_buffer, &mi);
+  Av1InputWrap *w = g_new (Av1InputWrap, 1);
+  w->buf = gst_buffer_ref (frame->input_buffer);
+  if (!gst_buffer_map (w->buf, &w->mi, GST_MAP_READ)) {
+    gst_buffer_unref (w->buf);
+    g_free (w);
+    gst_video_decoder_release_frame (dec, frame);
+    return GST_FLOW_ERROR;
+  }
+  if (lib.data_wrap (&d, w->mi.data, w->mi.size, free_input_wrap, w) < 0) {
+    free_input_wrap (w->mi.data, w);
+    gst_video_decoder_release_frame (dec, frame);
+    return GST_FLOW_ERROR;
   }
   d.m.offset = frame->system_frame_number;
   d.m.timestamp = GST_CLOCK_TIME_IS_VALID (frame->pts) ? (int64_t) frame->pts : INT64_MIN;
@@ -656,8 +705,7 @@ load_lib (void)
   SYM (get_picture, "dav1d_get_picture");
   SYM (close, "dav1d_close");
   SYM (flush, "dav1d_flush");
-  SYM (data_create, "dav1d_data_create");
-  *(void **) &lib.data_wrap = dlsym (h, "dav1d_data_wrap");
+  SYM (data_wrap, "dav1d_data_wrap");
   SYM (data_unref, "dav1d_data_unref");
   SYM (picture_unref, "dav1d_picture_unref");
 #undef SYM

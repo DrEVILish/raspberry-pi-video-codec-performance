@@ -36,7 +36,10 @@ on_deep_element_added (GstBin * bin, GstBin * sub, GstElement * e, gpointer u)
   static const char *intra[] = { "avdec_prores", "avdec_dnxhd", "avdec_hap", "avdec_mjpeg", "avdec_png",
     "avdec_cfhd", "avdec_ffv1", "avdec_jpeg2000", "avdec_utvideo", "avdec_magicyuv", "avdec_huffyuv",
     "avdec_ffvhuff", "avdec_dvvideo", "avdec_v210", "avdec_qoi", "jpegdec", "pngdec",
-    "cutepimjpegdec", "cutepipngvdec", "cutepicfhddec", NULL };
+    "cutepimjpegdec", "cutepipngvdec", "cutepicfhddec", "cutepihapdec", "cutepiqtrledec",
+    "cutepiproresdec", "cutepidnxhddec", "cutepiffv1dec", "cutepij2kdec", "cutepiutvideodec",
+    "cutepimagicyuvdec", "cutepihuffyuvdec", "cutepidvdec", "cutepispeedhqdec", "cutepinotchlcdec",
+    "cutepidxvdec", NULL };
   GstElementFactory *f = gst_element_get_factory (e);
   if (!f) return;
   for (int i = 0; intra[i]; i++)
@@ -51,7 +54,10 @@ Python (PyGObject):
 
 ```python
 INTRA = {"avdec_prores", "avdec_dnxhd", "avdec_hap", "avdec_mjpeg", "avdec_png", "avdec_cfhd", "avdec_ffv1",
-         "jpegdec", "pngdec", "cutepimjpegdec", "cutepipngvdec", "cutepicfhddec"}
+         "jpegdec", "pngdec", "cutepimjpegdec", "cutepipngvdec", "cutepicfhddec", "cutepihapdec",
+         "cutepiqtrledec", "cutepiproresdec", "cutepidnxhddec", "cutepiffv1dec", "cutepij2kdec",
+         "cutepiutvideodec", "cutepimagicyuvdec", "cutepihuffyuvdec", "cutepidvdec", "cutepispeedhqdec",
+         "cutepinotchlcdec", "cutepidxvdec"}
 def on_added(bin, sub, e):
     f = e.get_factory()
     if f and f.get_name() in INTRA and any(p.name == "qos" for p in e.list_properties()):
